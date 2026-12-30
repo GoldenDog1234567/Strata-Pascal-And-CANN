@@ -85,10 +85,20 @@ extern "C" __global__ __aicore__ void strata_bf16_gemv(GM_ADDR data, GM_ADDR wei
     TQue<TPosition::VECOUT, 1> output;
     TBuf<TPosition::VECCALC> mask_buf, scratch;
     const uint32_t chunk = width < max_width ? width : max_width;
-    pipe.InitBuffer(input, 1, chunk * sizeof(uint16_t));
+    uint32_t batch = 1;
+#ifdef STRATA_CANN_TILED_GEMV
+    // GR Up, router, index projections and alpha/beta. The short final
+    // Inject and the wide split reduction retain the scalar-tail path.
+    if (width == 320) batch = 8;
+    else if (width == 2560) batch = 2;
+#endif
+    const uint32_t extent = batch * chunk;
+    pipe.InitBuffer(input, 1, extent * sizeof(uint16_t));
     pipe.InitBuffer(output, 1, 32);
     pipe.InitBuffer(mask_buf, chunk * sizeof(uint16_t));
-    pipe.InitBuffer(scratch, (width + 2 * chunk + 24) * sizeof(float));
+    const uint32_t partial_pitch = (width + 511) / 512 * 8;
+    pipe.InitBuffer(scratch, (batch * width + 2 * extent + 24 +
+                              (batch > 1 ? 24 * partial_pitch : 0)) * sizeof(float));
     auto x = buffer<uint16_t>(data, width);
     auto w = buffer<uint16_t>(weights, rows * width);
     auto y = buffer(dst, rows);
@@ -97,16 +107,47 @@ extern "C" __global__ __aicore__ void strata_bf16_gemv(GM_ADDR data, GM_ADDR wei
     auto mask = mask_buf.Get<uint16_t>();
     Duplicate(mask.ReinterpretCast<int32_t>(), -65536, chunk / 2);
     auto activation = scratch.Get<float>();
-    auto row = activation[width];
-    auto work = row[chunk];
-    auto sum = work[chunk];
+    auto row = activation[batch * width];
+    auto work = row[extent];
+    auto sum = work[extent];
     auto out = sum[16];
     expand(input, x, mask, activation, chunk);
     if (width > chunk) expand(input, x[chunk], mask, activation[chunk], width - chunk);
+#ifdef STRATA_CANN_TILED_GEMV
+    auto partial = sum[batch > 1 ? 24 : 0];
+    auto map = partial[batch > 1 ? 16 * partial_pitch : 0].ReinterpretCast<uint32_t>();
+    if (batch > 1) {
+        reduction_map(map, width / 64);
+        for (uint32_t i = 1; i < batch; i *= 2) DataCopy(activation[i * width], activation, i * width);
+    }
+#endif
     // Each matrix ends on a whole block, except a short final Inject
     // matrix. Its only writer uses scalar stores and flushes the cache line.
     for (uint32_t r = GetBlockIdx() * 8; r < rows + rows2; r += GetBlockNum() * 8) {
         const uint32_t count = rows + rows2 - r < 8 ? rows + rows2 - r : 8;
+#ifdef STRATA_CANN_TILED_GEMV
+        if (batch > 1 && count == 8) {
+            for (uint32_t i = 0; i < 8; i += batch) {
+                auto raw = input.AllocTensor<uint16_t>();
+                if (r < rows) DataCopy(raw, w[(r + i) * width], extent);
+                else DataCopy(raw, w2[(r - rows + i) * width], extent);
+                input.EnQue(raw);
+                auto packed = input.DeQue<uint16_t>();
+                for (uint32_t j = 0; j < extent; j += width) {
+                    auto even = row[j].ReinterpretCast<int32_t>();
+                    Muls(even, packed[j].ReinterpretCast<int32_t>(), 65536, width / 2);
+                    And(row[j + width / 2].ReinterpretCast<uint16_t>(), packed[j], mask, width);
+                }
+                input.FreeTensor(packed);
+                Mul(row, row, activation, extent);
+                WholeReduceSum(partial[i * (width / 64)], row, 64, extent / 64, 1, 1, 8);
+            }
+            finish_dots(out, partial, map, width / 64);
+            if (r < rows) store_row(output, y[r], out, count);
+            else store_row(output, y2[r - rows], out, count);
+            continue;
+        }
+#endif
         for (uint32_t i = 0; i < count; ++i) {
             for (uint32_t j = 0; j < width; j += chunk) {
                 const uint32_t n = width - j < chunk ? width - j : chunk;

@@ -1,6 +1,7 @@
 // Reduced, deterministic v3 pack. Runs the same loader, two different layer
 // types, CPU misses, state updates and output head as the full decoder.
 #include "cann/session.hpp"
+#include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/f16_bits.hpp"
 
 #include <algorithm>
@@ -175,7 +176,7 @@ struct Reference {
     }
 };
 
-void check_step(Session& s, Reference& ref, int token, bool predict) {
+void check_step(Session& s, Reference& ref, int token, bool predict, int first_id = 0) {
     float logits[16]{};
     const int id = s.step(token, predict, logits, nullptr);
     require(id == (predict ? 15 : -1), "unexpected greedy prediction");
@@ -185,13 +186,17 @@ void check_step(Session& s, Reference& ref, int token, bool predict) {
                 s.pos, residual, ref.residual, ref.gdn, ref.qsa, get(s.shared), get(s.parts), get(s.parts + 256));
     if (predict) for (int i = 0; i < 16; ++i)
         near(logits[i], (i == 15 ? 2 : 1) * Reference::mix(ref.residual), "output projection");
-    require(get(s.ids) == 0 && get(s.ids + 1) == 1, "route tie order");
+    require(get(s.ids) == first_id && get(s.ids + 1) == first_id + 1, "route tie order");
     int step[kStepCount], selected[5];
     download(step, s.step_dev, sizeof(step));
+    const int width = std::min(s.pos, s.cap);
     require(step[kStepPos] == s.pos - 1 && step[kStepNKv] == s.pos && step[kStepNBid] == s.pos / 4 &&
-            step[kStepWidth] == s.pos, "incorrect step counts");
-    download(selected, s.selected, s.pos * sizeof(int));
-    for (int i = 0; i < s.pos; ++i) require(selected[i] == i, "wrong selected cell");
+            step[kStepWidth] == width && width <= 5, "incorrect step counts");
+    download(selected, s.selected, width * sizeof(int));
+    // At 5 cells with a width of 4 the raw tail wins, followed by the first
+    // three tied cells from the completed block. IDs are returned in order.
+    for (int i = 0; i < width; ++i)
+        require(selected[i] == (i == width - 1 ? s.pos - 1 : i), "wrong selected cell");
     const auto& index = s.states[1].index;
     near(get(index.pooled + (s.pos / 4) * 16), 1.f, "moving indexer spare");
     if (s.pos % 4) near(get(index.tail + ((s.pos - 1) % 4) * 16), 4.f, "raw indexer tail");
@@ -210,11 +215,51 @@ void check_step(Session& s, Reference& ref, int token, bool predict) {
     download(values, s.r, 512 * sizeof(float));
     for (int i = 0; i < 512; ++i) near(values[i], ref.residual, "residual chain");
 }
+
+void check_cache(ModelGeometry g) {
+    g.idx_top_k = 1;  // exercise the switch from identity to scored selection at step 5
+    Session s(".", {0, 5, 2, 3}, g);
+    rejects<std::invalid_argument>([&] { Session bad(".", {0, 4, 2, 1}, g); }, "undersized cache accepted");
+    rejects<std::invalid_argument>([&] { Session bad(".", {0, 4, 0, 1}, g); }, "cache without slots accepted");
+    Reference ref;
+    auto traffic = [&](size_t uploads, size_t hits) {
+        require(s.stats.uploads == uploads && s.stats.cache_hits == hits &&
+                s.stats.upload_bytes == uploads * s.blob_bytes, "wrong expert cache traffic");
+    };
+    check_step(s, ref, 0, true);
+    traffic(4, 0);
+    check_step(s, ref, 1, true);
+    traffic(4, 4);
+    // Even/odd expert pairs have identical weights. Change the second layer's
+    // winners to force a cold fill followed by eviction of the oldest slot.
+    std::vector<uint16_t> router(8 * 256);
+    auto* weights = const_cast<uint16_t*>(s.model.layers[1].router);
+    std::fill_n(router.begin() + 2 * 256, 2 * 256, bf16_from_f32(.25f));
+    upload(weights, router.data(), router.size() * 2);
+    check_step(s, ref, 0, true, 2);
+    traffic(6, 6);
+    // Rank zero now misses while rank one is the oldest resident. A one-pass
+    // eviction algorithm would accidentally discard that second hit.
+    std::fill(router.begin(), router.end(), 0);
+    upload(weights, router.data(), router.size() * 2);
+    check_step(s, ref, 1, true);
+    traffic(7, 9);
+    check_step(s, ref, 0, true);
+    traffic(7, 13);
+    s.reset();
+    traffic(0, 0);
+    require(std::all_of(s.cache_ids.begin(), s.cache_ids.end(), [](int id) { return id < 0; }), "cache survived reset");
+    Session mixed(".", {0, 1, 1, 1}, g);
+    Reference other;
+    check_step(mixed, other, 0, true);
+    require(mixed.stats.uploads == 2 && !mixed.stats.cache_hits, "cache mixed route count");
+    std::puts("CANN cache: cold fill, reuse, layer isolation, eviction, mixed routes and reset passed");
+}
 }  // namespace
 
-int main(int argc, char**) try {
-    if (argc == 2) {
-        // Alternate two independent contexts and reuse each handoff event.
+int main(int argc, char** argv) try {
+    if (argc == 2 && std::string(argv[1]) == "runtime") {
+        // Alternate two independent sessions and repeat each host handoff.
         Runtime first(0);
         first.check_budget(1024);
         rejects<std::invalid_argument>([] { Runtime invalid(-1); }, "negative device accepted");
@@ -244,7 +289,7 @@ int main(int argc, char**) try {
             for (int i = 0; i < 64; ++i)
                 require(result[i] == input[(i / 16) * 32 + i % 16 + pass * 16], "strided copy");
         }
-        std::puts("CANN runtime: two contexts, event reuse, pinned upload and Q/gate split passed");
+        std::puts("CANN runtime: two sessions, repeated handoff, pinned upload and Q/gate split passed");
         return 0;
     }
     char pattern[] = "decode-XXXXXX";
@@ -261,6 +306,10 @@ int main(int argc, char**) try {
     g.ssm_k_heads = g.idx_top_k = 4;
     g.n_expert = g.ssm_v_heads = 8;
     g.ssm_value_dim = g.n_ff = g.n_ff_shexp = 128;
+    if (argc == 2 && std::string(argv[1]) == "cache") {
+        check_cache(g);
+        return 0;
+    }
     Session session(".", {0, 5, 1}, g);
     // Reject corrupt and truncated metadata before using the destination.
     std::filesystem::create_directory("bad");
@@ -272,6 +321,21 @@ int main(int argc, char**) try {
     std::string error;
     require(!table.load("bad", session.memory->data(), 64, error) && error.find("wrong.weight") != std::string::npos,
             "bad copy size not rejected at index validation");
+    // Both plain F16 storage formats emitted by pack_index.py are legal for
+    // auxiliary rows. Check the bytes after a direct copy and a conversion.
+    std::filesystem::create_directory("aux");
+    std::ofstream("aux/index.txt") << "# strata pack index v3\n# align 64 pool 128 tensors 2\n"
+        "half.weight 0 0 0 32 0 32 16 0 0 0 0 0 0 0 0 0 0 0\n"
+        "promoted.weight 0 3 32 64 64 32 16 0 0 0 0 0 0 0 0 0 0 0\n";
+    const std::vector<uint16_t> raw(16, f16_from_f32(-.25f));
+    const std::vector<float> promoted(16, 1.5f);
+    std::ofstream("aux/dense.bin", std::ios::binary)
+        .write(reinterpret_cast<const char*>(raw.data()), 32)
+        .write(reinterpret_cast<const char*>(promoted.data()), 64);
+    Allocation aux(128);
+    require(table.load("aux", aux.data(), 128, error), "legal auxiliary F16 rows rejected");
+    require(get(static_cast<uint16_t*>(aux.data()) + 15) == raw.back() &&
+            get(static_cast<uint16_t*>(aux.data()) + 47) == f16_from_f32(promoted.back()), "F16 upload mismatch");
     rejects<std::out_of_range>([&] { session.step(16, true, nullptr, nullptr); }, "bad input ID accepted");
     std::atomic_bool stop{true};
     rejects<std::runtime_error>([&] { session.step(0, true, nullptr, &stop); }, "cancel ignored");

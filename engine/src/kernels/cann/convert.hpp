@@ -3,6 +3,33 @@
 #include "device.hpp"
 
 namespace strata_cann {
+#ifdef STRATA_CANN_TILED_GEMV
+// One DMA output block holds eight row sums. Each row has 1..64 whole
+// vectors. Keep the normal two-stage FP32 reduction order without moving
+// each dot through the scalar pipeline. The second pass needs a block-aligned
+// source stride, so only short/odd rows need the padding gather.
+__aicore__ inline void reduction_map(const AscendC::LocalTensor<uint32_t>& map, uint32_t groups) {
+    if (groups % 8 == 0) return;
+    const uint32_t pitch = (groups + 7) / 8 * 8;
+    for (uint32_t r = 0; r < 8; ++r)
+        for (uint32_t j = 0; j < pitch; ++j)
+            map.SetValue(r * pitch + j, (r * groups + (j < groups ? j : 0)) * 4);
+    fence<AscendC::HardEvent::S_V>();
+}
+
+__aicore__ inline void finish_dots(const AscendC::LocalTensor<float>& out,
+                                   const AscendC::LocalTensor<float>& partial,
+                                   const AscendC::LocalTensor<uint32_t>& map, uint32_t groups) {
+    const uint32_t pitch = (groups + 7) / 8 * 8;
+    auto rows = partial;
+    if (pitch != groups) {
+        rows = partial[8 * pitch];
+        Gather(rows, partial, map, 0, 8 * pitch);
+    }
+    WholeReduceSum(out, rows, groups, 8, 1, 1, pitch / 8);
+}
+#endif
+
 // m200 bitwise ops use 16-bit lanes. Keep the two halves together for adds.
 __aicore__ inline void mask_bits(const AscendC::LocalTensor<int32_t>& dst, const AscendC::LocalTensor<int32_t>& src,
                                 int32_t mask, uint32_t n) {

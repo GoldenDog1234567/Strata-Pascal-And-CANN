@@ -92,14 +92,15 @@ size_t Session::layout(void* base) {
     shared_scratch = c.take<float>(shared_expert_scratch_bytes(g.n_ff) / sizeof(float));
     x_scaled = c.take<uint8_t>(n / 32 * 34);
     scales = c.take<float>(n / 32);
-    resident = c.take<int>(g.n_expert);
+    resident = cache_per_layer ? nullptr : c.take<int>(g.n_expert);
     slot = c.take<int>(routes);
     dst = c.take<int>(routes);
-    count = c.take<int>(1);
+    count = cache_per_layer ? nullptr : c.take<int>(1);
     parts = c.take<float>(routes * n);
-    hits = c.take<float>(routes * n);
+    hits = cache_per_layer ? nullptr : c.take<float>(routes * n);
     scratch = slots ? c.take<uint8_t>(moe_hit_grouped_scratch_bytes(routes, n, g.n_ff)) : nullptr;
-    arena = c.take<uint8_t>(slots * blob_bytes);
+    const size_t capacity = cache_per_layer ? size_t(cache_per_layer) * g.n_layers : slots;
+    arena = c.take<uint8_t>(capacity * blob_bytes);
     logits = c.take<float>(g.n_vocab);
     token_id = c.take<int>(1);
     return c.used;
@@ -107,10 +108,13 @@ size_t Session::layout(void* base) {
 
 Session::Session(const std::string& pack, const Options& options, const ModelGeometry& geometry)
     : rt(options.device), g(geometry), gr{g.n_embd, g.hc, g.hc_lr}, qsa(qsa_shapes(g)),
-      context(options.context), slots(options.expert_slots), cap(qsa_selection_width(kTopkMaxCells, qsa)),
+      context(options.context), slots(options.expert_slots), cache_per_layer(options.cache_per_layer),
+      cap(qsa_selection_width(kTopkMaxCells, qsa)),
       blob_bytes(CannS2{int(g.n_embd), int(g.n_ff)}.bytes()) {
     if (context <= 0 || context > kTopkMaxCells || slots < 0 || slots > g.n_expert_used)
         throw std::invalid_argument("CANN: context must be 1..32768 and slots 0..top-k");
+    if (cache_per_layer && (!slots || cache_per_layer < slots || cache_per_layer > g.n_expert))
+        throw std::invalid_argument("CANN: cache-per-layer requires 1 <= slots <= cache-per-layer <= experts");
     if (std::filesystem::exists(pack + "/native_experts.txt"))
         throw std::invalid_argument("CANN: expected a standard Q2_0 pack, not native experts");
     uint64_t pool = 0;
@@ -131,9 +135,15 @@ Session::Session(const std::string& pack, const Options& options, const ModelGeo
     model.bind(table, g);
     memory = std::make_unique<Allocation>(bytes);
     layout(memory->data());
-    staging = std::make_unique<Allocation>(blob_bytes, true);
+    staging = std::make_unique<Allocation>(blob_bytes * (cache_per_layer ? slots : 1), true);
     host_ids.resize(g.n_expert_used);
-    host_resident.resize(g.n_expert);
+    if (cache_per_layer) {
+        cache_ids.resize(g.n_layers * cache_per_layer);
+        cache_age.resize(cache_ids.size());
+        host_slots.resize(slots);
+        std::iota(host_slots.begin(), host_slots.end(), 0);
+        upload(dst, host_slots.data(), slots * sizeof(int));
+    } else host_resident.resize(g.n_expert);
     host_positions.resize(g.n_head);
     host_parts.resize(g.n_expert_used * g.n_embd);
     host_mid.resize(g.n_ff);
@@ -156,12 +166,26 @@ void Session::reset() {
     rt.activate();
     rt.wait();
     memory->zero(state_bytes);
+    std::fill(cache_ids.begin(), cache_ids.end(), -1);
+    std::fill(cache_age.begin(), cache_age.end(), 0);
+    stats = {};
     pos = 0;
     dirty = false;
 }
 
 void Session::mix(const Mixer& w) {
     gr_read(r, w.norm, w.down, w.up, w.inject, g.rms_eps, gr, workspace, mixed, inject, rt.stream());
+}
+
+void Session::prepare(const Matrix& a, const Matrix& b, const Matrix* c) {
+    // The projections sharing this input can request different Q8 layouts.
+    // BF16 is always consumed by the router, GDN gates or indexer key.
+    bool small = true, large = true;
+#ifdef STRATA_CANN_TILED_GEMV
+    small = !a.form.act_kind || !b.form.act_kind || (c && !c->form.act_kind);
+    large = a.form.act_kind || b.form.act_kind || (c && c->form.act_kind);
+#endif
+    quantize_act_images(mixed, g.n_embd, small ? x0 : nullptr, large ? xk : nullptr, bf16, rt.stream());
 }
 
 void Session::project(const Matrix& m, float* out) {
@@ -200,7 +224,13 @@ void Session::qsa_layer(const Layer& w, State& st) {
         rms_norm_weighted(data, norm, heads, dim, g.rms_eps, stream);
         rope_neox_apply(data, data, heads, dim, g.n_rot, cosines, sines, positions, stream);
     };
-    bf16_gemv_pair(bf16, w.index_k, raw, g.idx_key_dim, w.index_q, iq, g.idx_key_dim * g.idx_q_heads,
+    bool score = true;
+#ifdef STRATA_CANN_TILED_GEMV
+    // Top-k returns the identity sequence while all cells fit. Always
+    // append the key: later queries still need these pooled blocks.
+    score = pos >= cap;
+#endif
+    bf16_gemv_pair(bf16, w.index_k, raw, g.idx_key_dim, w.index_q, iq, score ? g.idx_key_dim * g.idx_q_heads : 0,
                    g.n_embd, stream);
     project(w.k, k);
     project(w.v, v);
@@ -210,8 +240,10 @@ void Session::qsa_layer(const Layer& w, State& st) {
     project(w.q, full);
     rt.copy_rows(q, full, g.head_dim * sizeof(float), 2 * g.head_dim * sizeof(float), g.n_head);
     rotate(q, w.qn, g.n_head, g.head_dim);
-    rotate(iq, w.iqn, g.idx_q_heads, g.idx_key_dim);
-    qsa_index_step(st.index.pooled, iq, nullptr, qsa, step_dev, context / g.idx_block + 2, scores, stream);
+    if (score) {
+        rotate(iq, w.iqn, g.idx_q_heads, g.idx_key_dim);
+        qsa_index_step(st.index.pooled, iq, nullptr, qsa, step_dev, context / g.idx_block + 2, scores, stream);
+    }
     topk_512_step(scores, qsa, cap, step_dev, selected, stream);
     kv_gather_step(st.keys, st.values, pages, selected, step_dev, cap, qsa, keys, values, stream);
     qsa_attend_step(q, keys, values, step_dev, cap, qsa, attn, nullptr, stream);
@@ -256,10 +288,60 @@ void Session::cpu_expert(const uint8_t* blob, float* target) {
     for (int i = 0; i < n; ++i) target[i] = dot(host_mid.data(), ff, i, true);
 }
 
+void Session::read_expert(int layer, int rank, uint8_t* blob) {
+    const int id = host_ids[rank];
+    if (id < 0 || id >= g.n_expert ||
+        !experts->read_at((layer * g.n_expert + id) * blob_bytes, blob, blob_bytes))
+        throw std::runtime_error("CANN: invalid route or short read from experts.bin");
+}
+
+void Session::stage_cached(int layer) {
+    const int begin = layer * cache_per_layer, end = begin + cache_per_layer;
+    // Pin every hit before selecting any victims. Otherwise an early miss
+    // could evict an older entry needed by a later rank on this same step.
+    for (int i = 0; i < slots; ++i) {
+        const int id = host_ids[i];
+        if (id < 0 || id >= g.n_expert) throw std::runtime_error("CANN: invalid expert ID");
+        const auto found = std::find(cache_ids.begin() + begin, cache_ids.begin() + end, id);
+        host_slots[i] = -1;
+        if (found != cache_ids.begin() + end) {
+            host_slots[i] = int(found - cache_ids.begin());
+            cache_age[host_slots[i]] = pos + 1;
+            ++stats.cache_hits;
+        }
+    }
+    // Pack adjacent victims into one pinned transfer. The preceding handoff
+    // has already drained any use of the old weights. On a read/upload failure
+    // the session stays dirty and reset invalidates the entire host directory.
+    auto* blob = static_cast<uint8_t*>(staging->data());
+    int first = 0, length = 0;
+    auto flush = [&] {
+        if (!length) return;
+        upload(arena + first * blob_bytes, blob, length * blob_bytes);
+        stats.uploads += length;
+        stats.upload_bytes += length * blob_bytes;
+        length = 0;
+    };
+    for (int i = 0; i < slots; ++i) {
+        if (host_slots[i] >= 0) continue;
+        const auto victim = std::min_element(cache_age.begin() + begin, cache_age.begin() + end);
+        const int index = int(victim - cache_age.begin());
+        if (index != first + length) flush();
+        if (!length) first = index;
+        read_expert(layer, i, blob + length * blob_bytes);
+        ++length;
+        cache_ids[index] = host_ids[i];
+        cache_age[index] = pos + 1;
+        host_slots[i] = index;
+    }
+    flush();
+    upload(slot, host_slots.data(), slots * sizeof(int));
+}
+
 void Session::moe(const Layer& w, int layer) {
     auto stream = rt.stream();
     const int n = g.n_embd, routes = g.n_expert_used;
-    quantize_act_images(mixed, n, x0, xk, bf16, stream);
+    prepare(w.gate, w.up);
     bf16_gemv(bf16, w.router, router, n, g.n_expert, stream);
     router_top10(router, 1, g.n_expert, routes, ids, prob, stream);
     quantize_q8_0_scaled(mixed, x_scaled, scales, n, stream);
@@ -277,32 +359,33 @@ void Session::moe(const Layer& w, int layer) {
     shared_expert(x0, xk, bf16, a.form, a.codes, a.scales, a.offsets, b.form, b.codes, b.scales, b.offsets,
                   c.form, c.codes, c.scales, c.offsets, w.shared_gate, shared_scratch, shared, n, g.n_ff, 32, stream);
     auto* blob = static_cast<uint8_t*>(staging->data());
-    auto read = [&](int rank) {
-        const int id = host_ids[rank];
-        if (id < 0 || id >= g.n_expert ||
-            !experts->read_at((layer * g.n_expert + id) * blob_bytes, blob, blob_bytes))
-            throw std::runtime_error("CANN: invalid route or short read from experts.bin");
-    };
-    if (slots) {
+    if (cache_per_layer) {
+        stage_cached(layer);
+        // Device ranks are always the first `slots` rows. Write those rows
+        // directly, without selecting, zero-filling or adding a second time.
+        CannS2{n, int(g.n_ff)}.grouped(arena, slot, dst, nullptr, slots, blob_bytes, x_scaled, scratch, parts, stream, scales);
+    } else if (slots) {
         std::fill(host_resident.begin(), host_resident.end(), -1);
         for (int i = 0; i < slots; ++i) {
-            read(i);
+            read_expert(layer, i, blob);
             upload(arena + i * blob_bytes, blob, blob_bytes);
+            ++stats.uploads;
+            stats.upload_bytes += blob_bytes;
             host_resident[host_ids[i]] = i;
         }
         upload(resident, host_resident.data(), host_resident.size() * sizeof(int));
         moe_hit_select(ids, resident, routes, g.n_expert, slot, dst, count, stream);
         CannS2{n, int(g.n_ff)}.grouped(arena, slot, dst, count, routes, blob_bytes, x_scaled, scratch, hits, stream, scales);
     }
-    std::fill(host_parts.begin(), host_parts.begin() + slots * n, 0.f);
+    if (!cache_per_layer) std::fill(host_parts.begin(), host_parts.begin() + slots * n, 0.f);
     for (int i = slots; i < routes; ++i) {
-        read(i);
+        read_expert(layer, i, blob);
         cpu_expert(blob, host_parts.data() + i * n);
     }
-    // The prior layer's combine finished at the handoff above. Only the CPU
-    // writes parts here; the device writes hits on the same stream as add.
-    upload(parts, host_parts.data(), host_parts.size() * sizeof(float));
-    if (slots) moe_hit_add(parts, hits, dst, count, routes, n, stream);
+    const int start = cache_per_layer ? slots * n : 0;
+    if (start < routes * n)
+        upload(parts + start, host_parts.data() + start, (routes * n - start) * sizeof(float));
+    if (!cache_per_layer && slots) moe_hit_add(parts, hits, dst, count, routes, n, stream);
     moe_combine(parts, prob, shared, block, n, routes, stream);
 }
 
@@ -329,9 +412,13 @@ int Session::step(int token, bool predict, float* host_logits, const std::atomic
         cancelled();
         const auto& w = model.layers[l];
         mix(w.attention);
-        quantize_act_images(mixed, g.n_embd, x0, xk, bf16, stream);
-        if (is_qsa_layer(g, l)) qsa_layer(w, states[l]);
-        else gdn_layer(w, states[l]);
+        if (is_qsa_layer(g, l)) {
+            prepare(w.q, w.k, &w.v);
+            qsa_layer(w, states[l]);
+        } else {
+            prepare(w.qkv, w.z);
+            gdn_layer(w, states[l]);
+        }
         gr_write(r, block, inject, gr, r, stream);
         mix(w.ffn);
         moe(w, l);
@@ -365,6 +452,7 @@ Decoder::Decoder(const std::string& pack, Options options) : impl_(std::make_uni
 Decoder::~Decoder() = default;
 int Decoder::position() const { return impl_->pos; }
 uint64_t Decoder::device_bytes() const { return impl_->device_bytes; }
+ExpertStats Decoder::expert_stats() const { return impl_->stats; }
 void Decoder::reset() { impl_->reset(); }
 int Decoder::step(int token, bool predict, float* logits, const std::atomic_bool* cancel) {
     return impl_->step(token, predict, logits, cancel);

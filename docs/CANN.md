@@ -15,8 +15,8 @@ mode=cpu
 soc=Ascend310P1
 build="$HOME/strata-build/$soc-$mode"
 cmake -S engine -B "$build" -DSTRATA_ENABLE_CANN=ON -DSTRATA_CANN_MODE="$mode" -DSOC_VERSION="$soc"
-cmake --build "$build" --parallel 4
-ctest --test-dir "$build" -V
+cmake --build "$build" --parallel 1
+ctest --test-dir "$build" -V -j 1
 ```
 
 | Mode | What the test runs |
@@ -32,7 +32,7 @@ only. Use the real driver on hardware. For a library-only build, set `-DSTRATA_B
 
 CTest runs `fp32`, `rows`, `projection`, `gdn`, `quant`, `gemv`, `attention`, `router`, `kv`,
 `indexer`, `topk`, `shared`, `gr`, `scaled`, `greedy` and `hits` separately. The decoder adds
-`runtime` and `decode`. To run just the indexer and selection tests:
+`runtime`, `decode` and `cache`. To run just the indexer and selection tests:
 
 ```sh
 ctest --test-dir "$build" -V -R '_(indexer|topk)$'
@@ -64,14 +64,55 @@ batched prefill or speculative decoding here. Sampling is greedy without penalti
 * Dense weights, GDN history and state, FP16 paged KV, a contiguous indexer pool and work buffers
   stay on device. `--slots N` loads the first N of each layer's ten routes into reusable device slots
   each step (default 10). The host computes the other routes synchronously from the same Q8 bytes and
-  FP32 scales. This reads `experts.bin` each step; there is no persistent expert cache.
+  FP32 scales. By default each step reads 48 × 10 blobs of 1,382,400 bytes from `experts.bin`
+  (663,552,000 bytes). Lowering `--slots` reduces uploads, not file reads.
 * Each decoder owns its context and stream. Use one caller at a time per decoder. `step(id, false)`
   advances the prompt without running the output head. Call `reset()` before reusing an interrupted
   sequence. Cancellation is checked between layers; it cannot interrupt an in-flight device kernel.
-* `cpu` is for reduced tests only. It rejects a total device budget above `UINT32_MAX` bytes.
-  The [decoder test](../engine/tests/core/cann_decode_test.cpp) builds a small synthetic pack and
-  checks GDN and QSA against a scalar reference. It does not establish full-pack compatibility,
-  generation quality or throughput on hardware.
+* `cpu` and `sim` are for reduced tests. Both reject a total device budget above `UINT32_MAX`
+  bytes. The 8.3.RC1 Ascend310P1 simulator returned inconsistent memory counters and could hang
+  on final context destruction after recording events. The simulator waits on the session stream
+  instead. Only `npu` checks free device memory and uses events for host handoffs.
+* The [decoder test](../engine/tests/core/cann_decode_test.cpp) builds a small synthetic pack and
+  checks five GDN and QSA steps against a scalar reference. It crosses a page and an index block,
+  alternates two sessions, and checks recovery after an interrupted step. It does not establish
+  full-pack compatibility, generation quality or throughput on hardware.
+
+### Optional decode optimizations
+
+Use separate build directories for the baseline and `-DSTRATA_CANN_TILED_GEMV=ON`. The latter
+processes multiple rows per transfer for the 2,560-wide projections, the 320-wide BF16 GR Up
+and short quantized rows including the 640-wide expert Down. It reduces eight outputs together
+in vector memory. The decoder also skips unused activation images and the indexer query when
+all cells fit. Index keys are still updated. The default is off. Run `projection`, `gemv`, `gr`,
+`hits`, `decode` and `cache` on both builds before comparing speed.
+
+`--cache-per-layer N` keeps up to N experts per layer on the device across tokens. Leave it at
+zero to stream weights. Otherwise use `1 <= --slots <= N <= 512`. Each layer protects all current
+hits, then replaces its least recently used slots. Ranks assigned to the CPU still read the file.
+`reset()` invalidates the cache and clears its counters. The cache replaces the streaming arena
+and uses `48 × N × 1,382,400` device bytes. For example, N=64 needs about 3.96 GiB for experts
+alone. Allow room for dense weights, state, KV and scratch too.
+
+On a 310P with enough memory and the standard pack, use the same prompt IDs in every run:
+
+```sh
+"$build/src/kernels/cann/strata-cann-decode" /path/to/pack --device 0 --context 2048 \
+    --slots 10 --cache-per-layer 64 --stats --max-new 129 123 456
+```
+
+`--stats` reports wall time from just after printing the first generated ID through printing the
+last. A 129-token run measures 128 decode steps. `cache_hits`, `uploaded_experts` and `upload_bytes`
+cover only device expert weights during those steps. Keep stdout on a local file for comparisons.
+Check the generated IDs first. Compare streaming and caching on the same build, then compare
+the two GEMV builds at the same cache size. Warm up and repeat in ABBA order. The target of
+10 tokens/s requires 128 timed steps in at most 12.8 seconds. No 310P throughput is established yet.
+
+With tiled GEMV enabled on CANN 8.3.RC1, the CPU twin passed `projection`, `gemv`, `gr`,
+`hits`, `runtime`, `decode` and `cache`. The five-step cache fixture uses two layers, two device
+routes and three slots per layer. It checked 7 uploads and 13 hits, including a change of routes
+and the first scored selection at step five. The Ascend310P1 simulator passed `projection` and
+`gemv` with the same optimization. These are focused checks on synthetic data.
 
 ## Operator contracts
 

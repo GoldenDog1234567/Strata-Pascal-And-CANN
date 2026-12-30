@@ -24,7 +24,7 @@ struct Session {
     const ModelGeometry g;
     const kernels::GrShapes gr;
     const kernels::QsaShapes qsa;
-    const int context, slots, cap;
+    const int context, slots, cache_per_layer, cap;
     const size_t blob_bytes;
     size_t state_bytes = 0, device_bytes = 0;
     int pos = 0;
@@ -43,17 +43,23 @@ struct Session {
     int *selected, *ids, *resident, *slot, *dst, *count;
     void* scratch;
     std::vector<int> host_ids, host_resident, host_positions;
+    // Cache keys include the layer. The device sees absolute slot numbers.
+    std::vector<int> cache_ids, cache_age, host_slots;
+    ExpertStats stats;
     std::vector<float> host_parts, host_input, host_mid, host_scale;
     std::vector<uint8_t> host_q8;
 
 private:
     size_t layout(void* base);
     void mix(const Mixer& w);
+    void prepare(const Matrix& a, const Matrix& b, const Matrix* c = nullptr);
     void project(const Matrix& m, float* out);
     void output(const Matrix& m, const float* x);
     void gdn_layer(const Layer& w, State& state);
     void qsa_layer(const Layer& w, State& state);
     void moe(const Layer& w, int layer);
+    void read_expert(int layer, int rank, uint8_t* blob);
+    void stage_cached(int layer);
     void cpu_expert(const uint8_t* blob, float* target);
 };
 

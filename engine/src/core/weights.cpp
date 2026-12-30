@@ -365,11 +365,18 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 err = "CANN: inconsistent quantized planes: " + r.name;
                 return false;
             }
-        } else if ((r.kind != WeightKind::F32 && r.kind != WeightKind::Bf16InF32) ||
-                   r.src_bytes != elements * 4 || r.dst_bytes != elements * (r.kind == WeightKind::F32 ? 4 : 2) ||
-                   r.code_bits || r.scales_bytes || r.offset_bytes || r.scales_fp16 || r.has_offset || r.codebook) {
-            err = "CANN: expected F32 or promoted BF16: " + r.name;
-            return false;
+        } else {
+            // pack_index.py can also emit auxiliary F16 tensors, either
+            // verbatim or promoted. The model checks the kind of each input.
+            const bool f16 = r.kind == WeightKind::Verbatim;
+            const bool f32 = r.kind == WeightKind::F32;
+            if ((!f16 && !f32 && r.kind != WeightKind::Bf16InF32 && r.kind != WeightKind::F16InF32) ||
+                r.src_bytes != elements * (f16 ? 2 : 4) || r.dst_bytes != elements * (f32 ? 4 : 2) ||
+                r.code_bits || r.scales_bytes || r.offset_bytes || r.scales_fp16 || r.has_offset || r.codebook ||
+                r.group_elems || r.code_bias || r.act_kind) {
+                err = "CANN: inconsistent dense tensor: " + r.name;
+                return false;
+            }
         }
         end = r.dst_off + r.dst_bytes;
     }

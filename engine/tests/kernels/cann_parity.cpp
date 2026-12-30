@@ -570,6 +570,8 @@ void test_scaled(int n, void* stream) {
         x[37] = std::nextafter(4.5f, 0.f); x[38] = std::nextafter(4.5f, 5.f);
         for (int i = 64; i < 96; ++i) x[i] *= 0x1p-121f;
         for (int i = 96; i < 128; ++i) x[i] *= 0x1p-65f;
+    }
+    if (n >= 192) {
         // A rounded-to-zero scale, then a nonzero scale with an overflowing
         // reciprocal. Zero lanes in either block must remain zero.
         for (int j = 0; j < 32; ++j) {
@@ -825,6 +827,8 @@ void test_matrix(int width, int rows, SForm form, void* stream) {
 
 void test_gemv(void* stream) {
     test_matrix(2560, 16, {}, stream);
+    test_matrix(640, 72, {}, stream);
+    test_matrix(2560, 8, {4, -8, 64, Codebook::Affine, true, 1}, stream);
     test_matrix(640, 8, {4, 0, 32, Codebook::Iq4Nl, false, 0}, stream);
     test_matrix(256, 8, {4, -8, 32, Codebook::Affine, true, 1}, stream);
     test_matrix(512, 8, {4, 0, 32, Codebook::Iq4Nl, false, 1}, stream);
@@ -1362,6 +1366,7 @@ int main(int argc, char** argv) {
         if (group == "all" || group == "projection") {
             test_conversion(stream);
             test_projection(80, 72, stream);
+            test_projection(320, 72, stream);
             test_projection(2560, 48, stream);
             test_projection(8192, 8, stream);
         }

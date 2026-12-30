@@ -42,7 +42,9 @@ Runtime::Runtime(int device) : device_(device) {
         check(aclrtCreateContext(&context_, device_), "create context");
         activate();
         check(aclrtCreateStream(&stream_), "create stream");
+#ifndef STRATA_CANN_SIM
         check(aclrtCreateEvent(&event_), "create event");
+#endif
     } catch (...) {
         release();
         throw;
@@ -77,7 +79,11 @@ void Runtime::drain() const noexcept {
 }
 
 void Runtime::wait() const {
-#ifndef ASCENDC_CPU_DEBUG
+#if defined(STRATA_CANN_SIM)
+    // CANN 8.3.RC1's 310P1 simulator can hang destroying the last context
+    // after recording events. A session queues all work on this one stream.
+    check(aclrtSynchronizeStream(stream_), "wait for simulated handoff");
+#elif !defined(ASCENDC_CPU_DEBUG)
     check(aclrtRecordEvent(event_, stream_), "record handoff");
     check(aclrtSynchronizeEvent(event_), "wait for handoff");
     check(aclrtResetEvent(event_, stream_), "reset handoff");
@@ -85,7 +91,9 @@ void Runtime::wait() const {
 }
 
 void Runtime::check_budget(size_t bytes) const {
-#ifdef ASCENDC_CPU_DEBUG
+#if defined(ASCENDC_CPU_DEBUG) || defined(STRATA_CANN_SIM)
+    // The simulator's driver stub can return success with invalid memory
+    // counters. Bound offline tests explicitly; allocation can still fail.
     if (bytes > UINT32_MAX) throw std::invalid_argument("CANN: use an NPU for a full-size pack");
 #else
     size_t available = 0, total = 0;

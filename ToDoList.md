@@ -1,8 +1,8 @@
 # Strata 昇腾 310P / CANN 剩余工作清单
 
-更新：2026-12-30 ｜ 分支：`feature/huawei-ascend-cann` ｜ 代码基线：`c8790a9d21d8f216c97c38d98e2445e58e1411ae`
+更新：2026-12-31 ｜ 分支：`feature/huawei-ascend-cann` ｜ 解码基线：`a4fde8b93`
 
-**下一项：完成 P0-03～08 的联调和实卡对照。当前工作区已有可选的逐 token 解码器，尚未完成真实 48 层验收。**
+**近期目标：单颗 310P、单会话持续 Decode 至少 10 tok/s。尚未完成真实 48 层验收。**
 
 首个目标是让 Qwen3.8-Flash-Next 的标准 Q2_0 专家包在 310P 上连续生成正确的 token。
 最终目标是接通模型加载、批量预填充、连续解码和服务，在约定的同条件实卡测试中，
@@ -13,7 +13,7 @@ Prefill 和 Decode 吞吐量分别达到 CUDA 基线的 90% 或以上。
 | 里程碑 | 完成条件 | 当前状态 |
 | --- | --- | --- |
 | M0 独立算子库 | CPU 孪生、310P1 仿真、设备编译与数值对照 | 基线已通过 |
-| M1 单层 | GR + GDN/QSA + 路由专家 + 共享专家 + 残差写回，两种层均能连续运行 | 缩小双层样例已有 CPU 孪生对照；真实形状整层待实测 |
+| M1 单层 | GR + GDN/QSA + 路由专家 + 共享专家 + 残差写回，两种层均能连续运行 | 缩小双层样例 CPU 孪生五步通过；真实形状整层待实测 |
 | M2 连续解码 | 真实权重、48 层、LM Head、贪心采样、跨步状态正确 | 已接通 token ID 入口；待标准包和实卡对照 |
 | M3 批量预填充 | 多 token 输入和逐 token 路径的末端状态、首个生成 token 一致 | 待完成 P1-01～03 |
 | M4 可用服务 | 内存预算、会话隔离、请求取消、流式生成和质量检查通过 | 待完成 P1-04～06、V-03 |
@@ -33,7 +33,20 @@ Prefill 和 Decode 吞吐量分别达到 CUDA 基线的 90% 或以上。
 
 基线隔离目录：`/mnt/H/build1/strata-310p-xCV3kZ9g/qsa-iXTDY0Lf`。CPU 日志 `cpu/full.log`、仿真日志 `sim-final/test.log`、各自 `Testing/Temporary/LastTest.log`、设备构建 `npu/build.log`、全仓结果 `check-logs/check.json`。
 
-#### 本轮增量（`c8790a9d2` 上未提交的工作区）
+#### 解码增量（`a4fde8b93` 及后续验证）
+
+验证目录 `D=/mnt/H/build1/strata-310p-xCV3kZ9g/acl-bVTybuT3`。CANN 8.3.RC1，串行执行。以下耗时为 CTest 时间，不能换算推理速度。
+
+- 最小 ACL 样例：`sim-event/probe.log` 与 `sim-core/probe.log` 中事件同步返回成功，最后一次 `aclrtDestroyContext` 未返回；`sim-stream/probe.log` 中流同步、上下文销毁和 `aclFinalize` 均成功。仿真 DDR 查询有 `0/0` 及可用量大于总量两种结果。仅 `sim` 切换为单流同步并使用与 CPU 孪生相同的离线预算上限。实卡事件复用、可用内存查询仍待验证。
+- `LIMIT=150 TEST_REGEX='_(runtime|scaled|greedy)$' LABEL=smoke bash "$D/run.sh" sim cfg build test`：3/3 通过，235.87 秒；其中 `runtime` 2.45 秒。日志 `sim/smoke.log`。此轮早于附加 F16 行改动。
+- `TEST_REGEX='_(runtime|decode|scaled|hits)$' LABEL=focus bash "$D/run.sh" cpu cfg build test`：`cpu/focus.log` 中 `runtime`、`decode`、`scaled` 通过，`hits` 运行中断。五步残差 `2.26214242 / 3.26262712 / 2.26262689 / 3.26262712 / 2.26262689` 均与标量参考一致，附加 F16 原样与提升存储两种格式通过。双会话、预取消、部分更新后重置、跨页、移动备用行、词表 logits 与贪心 ID 均核对。
+- `TEST_REGEX='_hits$' LABEL=hits-resume LIMIT=2400 bash "$D/run.sh" cpu test`：原逐行投影 1/1 通过，827.82 秒。`cpu/hits-resume.log`：10 个逆序槽全部命中最大绝对误差 `1.42e-9`，混合回填 `5.96e-8`，无效 count 和 rank 守卫通过。
+- `TILED=ON DECODE=OFF SUFFIX=-tile TEST_REGEX='_(projection|gemv|gr|hits)$' LABEL=tile LIMIT=2400 bash "$D/run.sh" cpu cfg build test`：4/4 通过，704.66 秒。`cpu-tile/tile.log`：S2 GEMV、GR mixed、十命中最大绝对误差分别为 `1.01e-7`、`1.19e-7`、`1.42e-9`。
+- `bash "$D/verify.sh" cpu npu check sim host`（分块投影与解码均开启）：`cpu-fast/decoder.log` 中 `runtime/decode/cache` 3/3 通过，1,329.32 秒。缓存样例两层各 3 槽，每层每步 2 个设备路由，5 步累计上传 7 次、命中 13 次。覆盖先保护后淘汰、第五步进入打分、重置及 CPU 混合路由。
+- `sim-fast/tiles.log` 中 `projection/gemv` 2/2 通过，353.39 秒。Ascend310P1 仿真 BF16 投影最大绝对误差 `3.81e-6`，S2 GEMV `1.01e-7`。仿真五步解码和缓存尚待验证。
+- `npu-fast/build.log` 构建、链接完成，`device_aic_obj.dir/flags.make` 同时包含 `--cce-aicore-arch=dav-m200` 和 `-DSTRATA_CANN_TILED_GEMV=1`。`npu-fast/symbols.log` 有 24 个全局内核。6 个库和程序均通过 `check_no_mmq.py` 与 `check_no_ggml.py`。`host-fast/build.log` 有 ccache 断言提示，`strata_kernels_cpu` 仍构建成功，`host-fast/Testing/Temporary/LastTest.log` 记录 `bf16_bits_test` 通过。
+
+#### 早期验证（`c8790a9d2` 上的工作区）
 
 本轮目录 `D=/mnt/H/build1/strata-310p-xCV3kZ9g/resume-ocVK3BVO`。构建与 CTest 均为单任务。配置示例和接口见 [docs/CANN.md](docs/CANN.md)。
 
@@ -91,46 +104,46 @@ Prefill 和 Decode 吞吐量分别达到 CUDA 基线的 90% 或以上。
 
 入口：[s2_expert_grouped.hpp](engine/include/strata/kernels/s2_expert_grouped.hpp)、[expert.hpp](engine/include/strata/kernels/cpu/expert.hpp)、[expert_layout.hpp](engine/include/strata/kernels/cpu/expert_layout.hpp)。实际顺序见 [session.cpp](engine/src/core/session.cpp) 的 `session_capture_token`。
 
-- [ ] 实现 `moe_hit_select`：由每层驻留表和路由 ID 生成 `slot/dst/count`。保留原始路由排名，分清专家 ID、缓存槽和输出行。
-- [ ] 实现 `moe_hit_grouped_scratch_bytes`，规划 Gate/Up、量化中间值、可选 Scale 和临时输出；区分最大容量 `cap` 与设备实际 `count`。
-- [ ] 实现 `moe_hit_grouped_s2`、`moe_hit_grouped_s2_dev`：从真实专家 blob 读取交错的 Gate/Up 行及其后 Down 平面。专家权重 Scale 为 FP16，与普通 SForm 的 FP32 Scale 不同。
-- [ ] 执行 Gate/Up → `silu(gate)*up` → Q8_0 → Down，按 `dst_index` 回填。实现 `moe_hit_add`，确认 CPU 未命中行与 NPU 命中行各写一次，`moe_combine` 只乘一次路由权重、共享专家只加一次。
-- [ ] 验收：0、1、部分、全部 10 个命中；槽位乱序、非连续目标、不同层复用槽、`count < cap`、带/不带 Scale。逐专家比较中间量和合并结果，重复运行不得残留上一 token 数据。
+- [x] `moe_hit_select` 由每层驻留表和路由 ID 生成 `slot/dst/count`，保留原始路由排名。
+- [x] `moe_hit_grouped_scratch_bytes` 规划 Gate/Up、量化中间值和可选 Scale；区分最大容量 `cap` 与设备实际 `count`。
+- [x] `moe_hit_grouped_s2`、`moe_hit_grouped_s2_dev` 按标准 S2 布局读取交错 Gate/Up、Down 和 FP16 权重 Scale。与普通 SForm 的 FP32 Scale 分开处理。
+- [x] Gate/Up → `silu(gate)*up` → Q8_0 → Down，按 `dst_index` 回填。`moe_hit_add` 保留 CPU 未命中行，`moe_combine` 只加权一次。缩小样例验证 CPU 全未命中与混合命中的首步一致。
+- [x] CPU 孪生验证 0、1、部分、全部 10 个命中、乱序槽、非连续目标、`count < cap`、带/不带 Scale、逐专家 Gate/Up、回填和守卫。设备端仍需核对。
 
 ### P0-04 ACL 运行时与 CPU/NPU 协同（可与 P0-01～03 并行）
 
 入口：[engine/CMakeLists.txt](engine/CMakeLists.txt)、[launch.cpp](engine/src/kernels/cann/launch.cpp)、[elementwise.hpp](engine/include/strata/kernels/elementwise.hpp)、[session.cpp](engine/src/core/session.cpp)。
 
-- [ ] 保留独立算子模式，增加明确选择的 CANN 推理构建路径。目前 `STRATA_ENABLE_CANN` 加入算子目录后直接返回，未编译完整引擎。
-- [ ] 接通 ACL 初始化、设备选择、上下文、流、事件、错误传递和逆序释放；覆盖初始化失败、重复创建/销毁、异步错误及多次请求。
-- [ ] 实现权重常驻区、临时工作区、KV 池、GDN 状态和主机暂存区的预算与分配；检查字节溢出、对齐、OOM 和部分初始化回收。单 token 路径无动态分配。
-- [ ] 为 `layer.cpp` 中的 CUDA 内存复制、清零、二维复制和同步提供 ACL 执行路径。特别检查 Q/Gate 半行拆分的行距以及 `step` 在每个 token 开始时的可见性。
-- [ ] 为 `doorbell_publish/ring/wait`、`copy_from_mapped`、行收集/回填写入实现等价协同。先保证拷贝与事件依赖正确，再评估映射内存；不能假设 CUDA 的主机指针可直接供 AI Core 使用。
+- [x] 保留独立算子模式，`STRATA_CANN_DECODE=ON` 增加解码库、命令行和 `runtime/decode/cache` 三组测试。
+- [x] [runtime.cpp](engine/src/core/cann/runtime.cpp) 实现 ACL 生命周期、独立上下文、流和错误传递。仿真已测双上下文交替、清零、锁页上传和 Q/Gate 半行复制。
+- [x] [decode.cpp](engine/src/core/cann/decode.cpp) 预分配权重、工作区、分页 KV、GDN 状态和主机暂存。每步上传 `step`，每层路由后同步并回填，主机不直接访问设备地址。
+- [ ] 实卡验证事件复用、异步错误、OOM、初始化中断回收和多次请求；测单 token 动态分配及内存峰值。当前 CPU 未命中同步计算，映射内存及异步工作者未接入。
 - [ ] 验收：CPU 专家结果到达后再合并，设备端结果到达后再复用缓冲区；多流、取消、超时、CPU 工作者异常和下一请求均无死锁或串数据。
 
 ### P0-05 两类完整层对照（依赖 P0-01～04）
 
-- [ ] 对接 [layer.cpp](engine/src/core/layer.cpp) 的 `gdn_layer`、`qsa_layer`、`moe_route`、`moe_shared` 和残差读写。先走标准权重、非融合 GDN、连续索引器池、FP16 设备 KV 及 Gather + Attention。
-- [ ] 显式选择已支持的后端路径。当前主干的快速选择、快速注意力、原生权重和发布内核可能调用尚未实现的符号；仅在运行时关开关不能解决链接依赖。拒绝不支持的配置并指出原因。
+- [x] 独立会话接通 GR、非融合 GDN、连续索引池、FP16 分页 KV、Gather + Attention、路由与共享专家。缩小双层样例在 CPU 孪生上连续运行五步。
+- [x] 显式选择标准平面权重和已有算子；拒绝原生专家、非 BF16 GR 和不支持的几何或量化配置。
 - [ ] 检查每层两次 GR、共享专家与路由专家的先后顺序、GDN 按 `h % h_k` 映射、GQA 按 `h / (heads/kv)` 映射，二者不可混用。
 - [ ] 验收：至少连续执行一层 GDN 和一层 QSA，各自跨两次以上更新；再串联层 0～3，比较每层残差、卷积历史、完整递推状态、KV、索引 ID、路由 ID、专家输出和最终隐藏向量。
 
 ### P0-06 模型加载与内存预算（依赖 P0-04）
 
-- [ ] 对接现有模型几何、权重表和专家布局。先支持一个明确版本的标准包；记录文件校验值、量化类型、分片、词表、上下文和所需内存。
-- [ ] 校验 Embedding、GR、GDN、QSA、Router、共享专家、路由专家和输出头的形状、偏移、Scale、可选 Offset、码本及 `act_kind`；加载前明确报告缺失或不支持的权重。
+- [x] 复用 `ModelGeometry`、`WeightTable`、`check_all` 和 `PackFile`。已测缩小 v3 包、损坏行、缺失专家文件和两种附加 F16 行。
+- [x] [model.hpp](engine/src/core/cann/model.hpp) 按名称校验所需权重的形状、类型、Scale、可选 Offset、码本和 `act_kind`；校验专家文件总长度。逐个专家内容未做校验和验证。
+- [ ] 取得实际标准包，核对文件校验值、量化类型、分片、词表、上下文和内存需求。
 - [ ] 为目标实卡估算固定权重、专家槽、上下文、各层状态及临时区峰值，确定驻留/卸载计划。分别测试小型固定样例和真实模型，验证分片边界、损坏元数据、容量不足及重载。
 
 ### P0-07 输出头、采样与首个 token（依赖 P0-05、06）
 
-- [ ] 接通 `embed_row`、`lm_head_mix` 和 `lm_head`。复用已有标准 Embedding、Q8_K 与量化 GEMV；验证输出头无 Inject、真实词表 248,320 行、最后一行与分块边界。
-- [ ] 依据 [sampler.hpp](engine/include/strata/kernels/sampler.hpp) 和 [sampler_parity.cpp](engine/src/kernels/sampler_parity.cpp) 实现贪心 `sample_tokens`，验证等分时的 ID、极低温度、EOS 和多行输入。多核 Argmax 需确定性合并。
+- [x] 已接通 Embedding、无 Inject 的输出 GR、Q8_K 与量化 GEMV。缩小样例核对全部 16 个 logits 和最后一行胜出的 ID。
+- [x] `sample_tokens` 支持无惩罚贪心。仿真 `greedy` 组核对 3、2,051 和 248,320 个合成 logits、并列、极低温度及多行输入。真实词表输出投影仍待验证。
 - [ ] 验收：同一权重、相同提示 token 下，检查 48 层输出、最终 logits 误差、排名与首个 token；首次分歧定位至层和中间张量。
 
 ### P0-08 连续解码与会话状态（依赖 P0-07）
 
-- [ ] 接通逐 token 会话循环。每步更新 `pos/n_kv/n_bid/width`，保证 GDN 状态、原始索引尾部、移动备用行和页表对应同一序列。初版可直接按流启动内核。
-- [ ] 用固定提示先逐 token 处理输入，作为批量 Prefill 的对照。覆盖 1、3、4、5、2,048、2,051、2,052 等长度及跨页生成，验证分段输入与一次输入的状态一致。
+- [x] `strata-cann-decode` 和 `Decoder::step` 接收 token ID。CPU 孪生已验证第 1～5 步 `pos/n_kv/n_bid/width`、卷积与递推、原始索引尾部、移动备用行和跨页值，覆盖双会话、预取消、中断后重置与上下文上限。
+- [ ] 补 2,048、2,051、2,052 等长度及跨页生成，验证分段输入与一次输入的状态一致。
 - [ ] 验收：连续生成、EOS、最大长度、取消后复用、会话重置及两会话交错执行；检查首个分歧 token、缓存越界、内存增长和残留状态。
 
 ## 2. P1：批量预填充、上下文与服务
@@ -168,7 +181,8 @@ Prefill 和 Decode 吞吐量分别达到 CUDA 基线的 90% 或以上。
 
 - [ ] 先实现 INT8 KV 的 `kv_append_q8_step/steps`、`kv_gather_q8_step`、Scale 和可选旋转，再评估 Q4、K8V4、BF16。FP8 单独评估设备支持和转换代价。
 - [ ] 实现 [kv_stream.hpp](engine/include/strata/kernels/kv_stream.hpp) 的主机镜像、驻留表、缺页解析、换入和回收。当前负页会跳过访问；正式路径必须在消费前解析缺页，不能读取旧 scratch。
-- [ ] 管理专家槽的分层映射、预取和淘汰，协调 CPU 未命中计算与 NPU 命中执行。记录命中率、传输字节和等待时间；测试极小缓存、反复逐出和会话恢复。
+- [x] `--cache-per-layer` 支持逐层 LRU、同一步命中保护和连续槽合并上传，`--stats` 记录命中数、上传专家数及字节数。CPU 孪生已测冷填、复用、淘汰、混合路由和重置。
+- [ ] 增加预取，协调 CPU 未命中计算与 NPU 命中执行。实测传输和等待时间；测试极小缓存、反复逐出和会话恢复。
 - [ ] 验收：非恒等页表、跨页、长上下文、取消/回滚及缓存恢复。逐格式报告内存节省、质量差异、Prefill 和 Decode 代价。
 
 ### P1-06 完整采样与服务接入（依赖 P0-08、P1-03）
@@ -207,7 +221,7 @@ Prefill 和 Decode 吞吐量分别达到 CUDA 基线的 90% 或以上。
 
 ### 每批修改的最小验证
 
-- [ ] 将新组加入 [CMakeLists.txt](engine/src/kernels/cann/CMakeLists.txt) 和 [cann_parity.cpp](engine/tests/kernels/cann_parity.cpp)。保留现有 `fp32/rows/projection/gdn/quant/gemv/attention/router/kv/indexer/topk/shared` 十二组。
+- [x] 既有十二组保留，新增 `gr/scaled/greedy/hits`，解码构建再增 `runtime/decode/cache`。
 - [ ] 先跑受影响分组，再对最终代码跑 CPU 孪生、Ascend310P1 全套 CTest；独立构建 `npu`，检查 `--cce-aicore-arch=dav-m200`、设备入口及主机链接。离线 stub 只用于离线构建和仿真。
 - [ ] 每组覆盖真实形状、分块尾部、空输入、非法形状、只读输入与守卫。编码/索引/离散 ID 做逐位检查；浮点结果记录容差、最大误差、首次差异和输入。仿真耗时不得外推实卡性能。
 - [ ] 执行默认 CPU 构建和 `bf16_bits_test`；检查新增源文件已纳入差异。执行 `git diff --check`、`git diff --cached --check`、`python3 -B tools/check_no_ggml.py --sources`、`python3 -B tools/check_no_mmq.py <实际二进制或库>`。合并前跑 `python tools/check`，记录所有未覆盖后端。
@@ -220,6 +234,7 @@ Prefill 和 Decode 吞吐量分别达到 CUDA 基线的 90% 或以上。
 
 ### V-04 性能目标（依赖 M2、M3、V-02、V-03）
 
+- [ ] 近期实卡验收：同一标准 Q2_0 包、固定提示 ID、`--slots 10 --stats --max-new 129`，排除首 token 后 128 步耗时 ≤12.8 秒。先比较 `--cache-per-layer 0` 与按显存选择的缓存容量，再固定缓存对照 `STRATA_CANN_TILED_GEMV=OFF/ON`。逐 ID 检查输出，记录专家命中和实际上传字节，详见 [CANN.md](docs/CANN.md#optional-decode-optimizations)。
 - [ ] 先填基线：310P 具体型号/卡数/显存、CUDA 对照型号/卡数/显存、CPU/RAM、驱动、CANN/CUDA 版本、编译参数、双方完整提交 SHA、模型包校验值。
 - [ ] 固定相同模型、量化、输入和输出 token 数、批量、上下文、采样、缓存冷热、专家驻留与卸载策略；记录不可对齐的差异。分别测短/长提示和持续生成，明确计时边界。
 - [ ] 同日预热后多轮 ABBA 交替测试，保存每轮原始日志、吞吐中位数、波动、首 token 延迟、每 token 延迟和峰值内存。每次只改变一个优化因素，记录回退项。

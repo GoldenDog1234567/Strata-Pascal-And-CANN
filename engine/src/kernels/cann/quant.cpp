@@ -325,16 +325,25 @@ __aicore__ inline void project(GM_ADDR blocks, GM_ADDR codes, GM_ADDR scales, GM
     const bool k = mode & use_k;
     const uint32_t step = k ? 256 : 32, stride = k ? q8k_bytes : q80_bytes;
     const uint32_t groups = width / group, per_byte = 8 / bits, bytes = width / per_byte;
-    const uint32_t pitch = (width + 63) / 64 * 64;
+    // Bound the expanded tile to 5120 floats. Gate/Up uses two rows per
+    // transfer, Down eight. Each tile ends on a whole 32-byte partial block.
+    uint32_t batch = 1;
+#ifdef STRATA_CANN_TILED_GEMV
+    if (width == 2560) batch = 2;
+    else if (width <= 640 && width % 128 == 0) batch = 8;
+#endif
+    const uint32_t lanes = batch * width, packed_bytes = batch * bytes;
+    const uint32_t pitch = (lanes + 63) / 64 * 64;
     // The m200 twin clips Gather to the source tensor length even when the
     // indices repeat. Reserve the expanded extent; DMA only the actual plane.
     const uint32_t span = mode & use_lut ? pitch : 0;
     const uint32_t plane = 8 * groups;
-    pipe.InitBuffer(input, 1, bytes > step + 32 ? bytes : step + 32);
+    pipe.InitBuffer(input, 1, packed_bytes > step + 32 ? packed_bytes : step + 32);
     pipe.InitBuffer(metadata, 1, ((mode & use_offset ? plane : 0) + pitch) * sizeof(float) +
                                  (Expert ? plane * sizeof(half) : 0));
     pipe.InitBuffer(output, 1, 32);
-    pipe.InitBuffer(scratch, (5 * pitch + 128 + span + 8) * sizeof(float));
+    const uint32_t partial_pitch = (width + 511) / 512 * 8;
+    pipe.InitBuffer(scratch, (5 * pitch + 128 + span + (batch > 1 ? 24 * partial_pitch : 8)) * sizeof(float));
     auto offset = buffer(offsets, rows * groups);
     auto x = scratch.Get<float>();
     auto row = x[pitch];
@@ -345,14 +354,22 @@ __aicore__ inline void project(GM_ADDR blocks, GM_ADDR codes, GM_ADDR scales, GM
     auto factor = mask[64].ReinterpretCast<float>();
     auto lut = factor[64];
     auto sum = lut[span];
-    CreateVecIndex(tmp, 0.0f, width);
-    Muls(tmp, tmp, inv_group, width);
-    Cast(scale_map, tmp, RoundMode::CAST_FLOOR, width);
-    Muls(scale_map, scale_map, 4, width);
+    // For one scale per 64 weights, gather only eight copies and reuse the
+    // same 32-byte block across the eight blocks of a vector instruction.
+    const bool broadcast = batch > 1 && group == 64;
+    const uint32_t scale_lanes = broadcast ? lanes / 8 : lanes;
+    CreateVecIndex(tmp, 0.0f, scale_lanes);
+    Muls(tmp, tmp, broadcast ? .125f : inv_group, scale_lanes);
+    Cast(scale_map, tmp, RoundMode::CAST_FLOOR, scale_lanes);
+    Muls(scale_map, scale_map, 4, scale_lanes);
+#ifdef STRATA_CANN_TILED_GEMV
+    auto pad_map = sum[batch > 1 ? 16 * partial_pitch : 0].ReinterpretCast<uint32_t>();
+    if (batch > 1) reduction_map(pad_map, width / 64);
+#endif
     if (bits != 8) {
-        CreateVecIndex(row.ReinterpretCast<int32_t>(), 0, width);
-        mask_bits(byte_map, row.ReinterpretCast<int32_t>(), -int32_t(per_byte), width);
-        if (bits == 4) Muls(byte_map, byte_map, 2, width);
+        CreateVecIndex(row.ReinterpretCast<int32_t>(), 0, lanes);
+        mask_bits(byte_map, row.ReinterpretCast<int32_t>(), -int32_t(per_byte), lanes);
+        if (bits == 4) Muls(byte_map, byte_map, 2, lanes);
         code_pattern(mask, factor, bits);
     }
     if (mode & use_lut) {
@@ -376,6 +393,7 @@ __aicore__ inline void project(GM_ADDR blocks, GM_ADDR codes, GM_ADDR scales, GM
                 const float d = fp32 ? buffer(act_scale, base + width / step).GetValue(base + j / step) : 0.f;
                 unpack_q8(input, act[j / step * stride], x[j], row.ReinterpretCast<half>(), k, fp32, d);
             }
+            for (uint32_t t = 1; t < batch; t *= 2) DataCopy(x[t * width], x, t * width);
         }
         if (slot < 0) continue;
         const uint64_t off = uint64_t(slot) * stride_bytes;
@@ -393,50 +411,62 @@ __aicore__ inline void project(GM_ADDR blocks, GM_ADDR codes, GM_ADDR scales, GM
             auto params = metadata.DeQue<float>();
             if (Expert) Cast(params, params[pitch].ReinterpretCast<half>(), RoundMode::CAST_NONE, plane);
             auto out = output.AllocTensor<float>();
-            for (uint32_t i = 0; i < 8; ++i) {
+            for (uint32_t i = 0; i < 8; i += batch) {
                 auto raw = input.AllocTensor<uint8_t>();
-                DataCopy(raw, packed[(r + i) * bytes], bytes);
+                DataCopy(raw, packed[(r + i) * bytes], packed_bytes);
                 input.EnQue(raw);
                 auto data = input.DeQue<uint8_t>();
                 auto halves = tmp.ReinterpretCast<half>();
-                Cast(halves, data, RoundMode::CAST_NONE, bytes);
+                Cast(halves, data, RoundMode::CAST_NONE, packed_bytes);
                 input.FreeTensor(data);
                 if (bits == 8) {
-                    Cast(row, halves, RoundMode::CAST_NONE, width);
+                    Cast(row, halves, RoundMode::CAST_NONE, lanes);
                 } else {
-                    Cast(row.ReinterpretCast<int32_t>(), halves, RoundMode::CAST_RINT, bytes);
-                    Gather(tmp, row, byte_map.ReinterpretCast<uint32_t>(), 0, width);
+                    Cast(row.ReinterpretCast<int32_t>(), halves, RoundMode::CAST_RINT, packed_bytes);
+                    Gather(tmp, row, byte_map.ReinterpretCast<uint32_t>(), 0, lanes);
                     auto words = tmp.ReinterpretCast<uint16_t>();
                     const BinaryRepeatParams repeat{1, 1, 1, 8, 8, 0};
                     And(words, words, mask.ReinterpretCast<uint16_t>(), 128, pitch / 64, repeat);
-                    Cast(row, tmp.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, width);
+                    Cast(row, tmp.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, lanes);
                     Mul(row, row, factor, 64, pitch / 64, repeat);
                 }
                 if (mode & use_lut) {
-                    Muls(row, row, 4.f, width);
-                    Cast(tmp.ReinterpretCast<int32_t>(), row, RoundMode::CAST_RINT, width);
-                    Gather(row, lut, tmp.ReinterpretCast<uint32_t>(), 0, width);
+                    Muls(row, row, 4.f, lanes);
+                    Cast(tmp.ReinterpretCast<int32_t>(), row, RoundMode::CAST_RINT, lanes);
+                    Gather(row, lut, tmp.ReinterpretCast<uint32_t>(), 0, lanes);
                 } else {
-                    Adds(row, row, bias, width);
+                    Adds(row, row, bias, lanes);
                 }
                 // Keep the gather base aligned even for rows with fewer than
                 // eight scales. The row start is part of each byte offset.
-                if (i) Adds(scale_map, scale_map, int32_t(groups * 4), width);
+                if (i) Adds(scale_map, scale_map, int32_t(batch * groups * 4), scale_lanes);
                 auto indices = scale_map.ReinterpretCast<uint32_t>();
-                Gather(tmp, params, indices, 0, width);
-                Mul(row, row, tmp, width);
+                Gather(tmp, params, indices, 0, scale_lanes);
+                const BinaryRepeatParams reuse{1, 1, 0, 8, 8, 1};
+                if (broadcast) Mul(row, row, tmp, 64, lanes / 64, reuse);
+                else Mul(row, row, tmp, lanes);
                 if (mode & use_offset) {
-                    Gather(tmp, params[plane], indices, 0, width);
-                    Add(row, row, tmp, width);
+                    Gather(tmp, params[plane], indices, 0, scale_lanes);
+                    if (broadcast) Add(row, row, tmp, 64, lanes / 64, reuse);
+                    else Add(row, row, tmp, lanes);
                 }
-                Mul(row, row, x, width);
+                Mul(row, row, x, lanes);
+#ifdef STRATA_CANN_TILED_GEMV
+                if (batch > 1) {
+                    WholeReduceSum(sum[i * (width / 64)], row, 64, lanes / 64, 1, 1, 8);
+                    continue;
+                }
+#endif
                 ReduceSum(sum, row, tmp, width);
                 fence<HardEvent::V_S>();
                 out.SetValue(i, sum.GetValue(0));
                 fence<HardEvent::S_V>();
             }
             metadata.FreeTensor(params);
-            Adds(scale_map, scale_map, -int32_t(7 * groups * 4), width);
+#ifdef STRATA_CANN_TILED_GEMV
+            if (batch > 1) finish_dots(out, sum, pad_map, width / 64);
+#endif
+            if (batch < 8) Adds(scale_map, scale_map, -int32_t((8 - batch) * groups * 4), scale_lanes);
             output.EnQue(out);
             auto result = output.DeQue<float>();
             DataCopy(y[r], result, 8);

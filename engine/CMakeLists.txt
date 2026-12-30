@@ -11,13 +11,13 @@
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.98 LANGUAGES CXX)
-# The first Ascend port builds standalone kernels and their parity test, not a serving engine.
-option(STRATA_ENABLE_CANN "EXPERIMENTAL: build Ascend 310P kernels only (docs/CANN.md)" OFF)
+# The Ascend build has standalone kernels and an opt-in token decoder (STRATA_CANN_DECODE).
+option(STRATA_ENABLE_CANN "EXPERIMENTAL: build the Ascend 310P backend (docs/CANN.md)" OFF)
 if(STRATA_ENABLE_CANN)
   if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906 OR STRATA_ENABLE_SYCL)
     message(FATAL_ERROR "STRATA_ENABLE_CANN needs a separate build directory with other GPU backends off")
   endif()
-  option(STRATA_BUILD_TESTS "Build the Ascend parity test" ON)
+  option(STRATA_BUILD_TESTS "Build the Ascend parity and enabled decoder tests" ON)
   if(STRATA_BUILD_TESTS)
     enable_testing()
   endif()
