@@ -20,8 +20,63 @@
 #include <random>
 #include <vector>
 
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_EXPERIMENTAL_SM60) && defined(__linux__) && !defined(STRATA_USE_HIP)
+#include <sys/mman.h>
+#include <unistd.h>
+#include <cstdlib>
+#endif
+
 namespace {
 using namespace strata::kernels;
+
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_EXPERIMENTAL_SM60) && defined(__linux__) && !defined(STRATA_USE_HIP)
+// A 1 MiB prefix ends part way through a row. Exercise both sides of that cut, including
+// duplicate and out-of-range rows, through the compact, split and decoded interfaces.
+int check_mapped_cache() {
+    constexpr uint32_t cut = (1u << 20) / PLE_ROW_BYTES, rows = cut + 2;
+    std::vector<uint8_t> gguf;
+    auto append = [&](auto value) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&value);
+        gguf.insert(gguf.end(), p, p + sizeof(value));
+    };
+    const std::string name = "per_layer_token_embd.weight";
+    append(uint32_t{0x46554747}); append(uint32_t{3}); append(uint64_t{1}); append(uint64_t{0});
+    append(uint64_t{name.size()}); gguf.insert(gguf.end(), name.begin(), name.end());
+    append(uint32_t{2}); append(uint64_t{PLE_HEAD_DIM}); append(uint64_t{rows});
+    append(uint32_t{20}); append(uint64_t{0});
+    gguf.resize((gguf.size() + 31) & ~size_t{31});
+    for (uint32_t r = 0; r < rows; ++r) {
+        for (int b = 0; b < PLE_HEAD_DIM / 32; ++b) {
+            append(uint16_t{0x3c00});
+            for (int j = 0; j < 16; ++j) append(uint8_t(r + 17 * b + j));
+        }
+    }
+    const int fd = memfd_create("ple-test", MFD_CLOEXEC);
+    if (fd < 0) return 1;
+    PleIoOptions io;
+    io.mode = PleIo::Mmap;
+    PleTable table;
+    std::string err;
+    const bool opened = write(fd, gguf.data(), gguf.size()) == (ssize_t) gguf.size() &&
+                        table.open("/proc/self/fd/" + std::to_string(fd), err, io);
+    close(fd);
+    if (!opened) return 1;
+    const uint32_t ids[PLE_N_HEADS] = {0, 1, 55, 56, cut - 1, cut, cut + 1, rows, UINT32_MAX, cut - 1};
+    std::vector<uint8_t> raw(PLE_N_HEADS * PLE_ROW_BYTES), test(raw.size());
+    std::vector<float> ref(NG_N_EMBD), out(ref.size());
+    if (!table.gather_raw_iq4nl(ids, 1, raw.data()) || !table.gather_batch(ids, 1, ref.data(), err)) return 1;
+    if (setenv("STRATA_PASCAL_PLE_VRAM_MIB", "1", 1) || setenv("STRATA_PASCAL_PLE_WARM_MIB", "1", 1)) return 1;
+    // With a second sm_61 this tests the device copy; with a lone card it tests mmap fallback.
+    table.warm_pascal_cache(0, []() -> uint64_t { return 4ull << 30; });
+    table.prefetch_rows(ids);
+    if (!table.issue(ids) || !table.collect(out.data(), err) || std::memcmp(out.data(), ref.data(), out.size() * 4)) return 1;
+    if (!table.gather_raw_iq4nl(ids, 1, test.data()) || test != raw) return 1;
+    std::memset(test.data(), 0xff, test.size());
+    if (!table.issue_batch_raw(ids, 1, test.data()) || !table.collect_batch_raw(err) || test != raw) return 1;
+    int current = -1;
+    return cudaGetDevice(&current) == cudaSuccess && current == 0 ? 0 : 1;
+}
+#endif
 
 int check(const std::vector<uint8_t>& raw, int64_t rows, const char* what) {
     float* dout = nullptr;
@@ -221,6 +276,9 @@ int main() {
             if (a != 0) { std::printf("  *** the BF16 out-of-table row does not decode to +0.0f\n"); ++bad; break; }
         }
     }
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_EXPERIMENTAL_SM60) && defined(__linux__) && !defined(STRATA_USE_HIP)
+    bad += check_mapped_cache();
+#endif
     std::printf("ple_iq4nl_dequant_test: %s\n", bad ? "FAILED" : "OK");
     return bad ? 1 : 0;
 }

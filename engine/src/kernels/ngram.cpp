@@ -10,6 +10,14 @@
 #include "strata/core/rdna23_opt.hpp"
 #include "strata/platform/memory.hpp"
 
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_EXPERIMENTAL_SM60) && defined(__linux__) && !defined(STRATA_USE_HIP)
+#define STRATA_PASCAL_PLE_CACHE 1
+#include "strata/core/on_device.hpp"
+#include <charconv>
+#include <chrono>
+#include <sys/sysinfo.h>
+#endif
+
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -400,6 +408,64 @@ struct PleTable::Impl {
     float scale = 1.0f;               // the FP8 table's one scale
     uint32_t rb = PLE_ROW_BYTES;      // bytes per row
     void decode(const uint8_t* row, float* out160) const { fmt->dequant(row, scale, out160); }
+
+#if defined(STRATA_PASCAL_PLE_CACHE)
+    // A complete, verified prefix of an IQ4_NL table. No per-row index or second host copy.
+    // The gather workers read it concurrently. On a transfer failure leave the allocation alive
+    // until close (another worker may still be copying) and resume reading the original mapping.
+    uint8_t* gpu = nullptr;
+    uint64_t gpu_rows = 0;
+    std::atomic<bool> cache_failed{false};
+    std::atomic<uint64_t> gpu_hits{0};
+
+    void release_cache() {
+        if (!gpu) return;
+        strata::core::OnDevice device(1);
+        (void) cudaFree(gpu);
+        std::fprintf(stderr, "strata PLE cache: GPU hits=%llu\n", (unsigned long long) gpu_hits.exchange(0));
+        gpu = nullptr;
+        gpu_rows = 0;
+        cache_failed.store(false);
+    }
+#endif
+    bool cached(uint32_t row) const {
+#if defined(STRATA_PASCAL_PLE_CACHE)
+        return row < gpu_rows && !cache_failed.load(std::memory_order_relaxed);
+#else
+        (void) row;
+        return false;
+#endif
+    }
+    bool copy_cached(uint32_t row, uint8_t* dst) {
+#if defined(STRATA_PASCAL_PLE_CACHE)
+        if (!cached(row)) return false;
+        strata::core::OnDevice device(1);
+        int d = -1;
+        if (cudaGetDevice(&d) == cudaSuccess && d == 1 &&
+            cudaMemcpy(dst, gpu + (size_t) row * rb, rb, cudaMemcpyDeviceToHost) == cudaSuccess) {
+            gpu_hits.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        (void) cudaGetLastError();
+        if (!cache_failed.exchange(true)) std::fprintf(stderr, "strata PLE cache: cache copy failed; using mmap\n");
+#else
+        (void) row;
+        (void) dst;
+#endif
+        return false;
+    }
+    void decode_mapped(uint32_t row, float* out) {
+        uint8_t buf[PLE_ROW_BYTES];
+        decode(copy_cached(row, buf) ? buf : data + (size_t) row * rb, out);
+    }
+#if !defined(_WIN32)
+    void hint_row(uint32_t row) const {
+        if (row >= n_rows || cached(row)) return;
+        const uintptr_t r0 = (uintptr_t) (data + (size_t) row * rb);
+        const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
+        (void) madvise((void*) p0, (size_t) (r0 + rb - p0), MADV_WILLNEED);
+    }
+#endif
     // STRATA_PLE_CHECK=1 (a diagnostic for #3602, off by default): the file and the table's offset, to re-read a row whose decoded
     // values are not plausible and compare the bytes the direct reader delivered with the file's own
     std::string path;
@@ -708,6 +774,84 @@ bool PleTable::open(const std::string& gguf_path, std::string& err, const PleIoO
     return true;
 }
 
+#if defined(STRATA_PASCAL_PLE_CACHE)
+void PleTable::warm_pascal_cache(uint64_t keep, uint64_t (*available)()) {
+    constexpr uint64_t MiB = 1ull << 20;
+    auto amount = [](const char* s, unsigned limit) -> uint64_t {
+        if (!s || !*s) return 0;
+        unsigned n = 0;
+        const auto r = std::from_chars(s, s + std::strlen(s), n);
+        return r.ec == std::errc{} && !*r.ptr && n <= limit ? n * MiB : 0;
+    };
+    const uint64_t vram = amount(std::getenv("STRATA_PASCAL_PLE_VRAM_MIB"), 3072);
+    const uint64_t warm = amount(std::getenv("STRATA_PASCAL_PLE_WARM_MIB"), 8192);
+    if ((!vram && !warm) || !available) return;
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->gpu || !impl_->data || mode() != PleIo::Mmap || locked() || !is_iq4nl()) return;
+    int primary = -1, count = 0;
+    cudaDeviceProp p{};
+    if (cudaGetDevice(&primary) != cudaSuccess || primary != 0 || cudaGetDeviceProperties(&p, 0) != cudaSuccess ||
+        p.major != 6 || p.minor != 1) return;
+
+    // Only clean file cache is warmed. Check the live limit (including cgroups), the requested
+    // floor and swap pressure every 32 MiB. Stop the sequential read if another job needs RAM.
+    const uint64_t start = available();
+    struct sysinfo info{};
+    if (start < std::max(keep, 2048 * MiB) || sysinfo(&info) != 0) return;
+    const uint64_t swap = info.freeswap * info.mem_unit;
+    auto safe = [&]() {
+        const uint64_t room = available();
+        return room >= keep && room >= start - 768 * MiB && sysinfo(&info) == 0 &&
+               info.freeswap * info.mem_unit + 32 * MiB >= swap;
+    };
+    using Clock = std::chrono::steady_clock;
+    const auto t0 = Clock::now();
+    const uint64_t offset = impl_->file->data_start() + impl_->file->find("per_layer_token_embd.weight")->offset;
+    std::unique_ptr<uint8_t[]> buf(new(std::nothrow) uint8_t[MiB]);
+    if (!buf) return;
+    auto read = [&](uint64_t at, uint64_t bytes, uint8_t* gpu) {
+        std::unique_ptr<uint8_t[]> check(gpu ? new(std::nothrow) uint8_t[MiB] : nullptr);
+        uint64_t pos = 0;
+        while (pos < bytes) {
+            const auto n = std::min(MiB, bytes - pos);
+            if ((pos % (32 * MiB) == 0 && !safe()) || !impl_->file->pread_at(offset + at + pos, buf.get(), n)) break;
+            if (gpu && (!check || cudaMemcpy(gpu + pos, buf.get(), n, cudaMemcpyHostToDevice) != cudaSuccess ||
+                        cudaMemcpy(check.get(), gpu + pos, n, cudaMemcpyDeviceToHost) != cudaSuccess ||
+                        std::memcmp(buf.get(), check.get(), n))) break;
+            pos += n;
+            strata::core::progress_beat();
+        }
+        return pos;
+    };
+
+    size_t free = 0, total = 0;
+    if (vram && cudaGetDeviceCount(&count) == cudaSuccess && count == 2 &&
+        cudaGetDeviceProperties(&p, 1) == cudaSuccess && p.major == 6 && p.minor == 1) {
+        strata::core::OnDevice device(1);
+        if (device.previous == 0 && cudaMemGetInfo(&free, &total) == cudaSuccess && free > 768 * MiB) {
+            const uint64_t cap = std::min<uint64_t>({vram, free - 768 * MiB, table_bytes()});
+            const uint64_t bytes = cap / impl_->rb * impl_->rb;
+            if (bytes && safe() && cudaMalloc(&impl_->gpu, bytes) == cudaSuccess) {
+                if (read(0, bytes, impl_->gpu) == bytes) impl_->gpu_rows = bytes / impl_->rb;
+                else impl_->release_cache();
+                (void) cudaMemGetInfo(&free, &total);
+            }
+        }
+        (void) cudaGetLastError();
+    }
+    if (vram && !impl_->gpu_rows) std::fprintf(stderr, "strata PLE cache: no verified helper copy; using mmap\n");
+    const auto t1 = Clock::now();
+    const uint64_t verified = impl_->gpu_rows * impl_->rb;
+    const uint64_t tail = std::min({warm, table_bytes() - verified, start - 1536 * MiB});
+    const uint64_t warmed = read(table_bytes() - tail, tail, nullptr);
+    std::fprintf(stderr, "strata PLE cache: gpu_rows=%llu free_mib=%zu verified_bytes=%llu warm_bytes=%llu "
+                         "avail_mib=%llu -> %llu upload=%.3fs warm=%.3fs\n",
+                 (unsigned long long) impl_->gpu_rows, free >> 20, (unsigned long long) verified,
+                 (unsigned long long) warmed, (unsigned long long) (start >> 20), (unsigned long long) (available() >> 20),
+                 std::chrono::duration<double>(t1 - t0).count(), std::chrono::duration<double>(Clock::now() - t1).count());
+}
+#endif
+
 void PleTable::wait_prefetches() {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->n_prefetch == 0) return;
@@ -746,12 +890,7 @@ void PleTable::prefetch_rows(const uint32_t* rows16) {
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
 #else
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
+        for (int h = 0; h < PLE_N_HEADS; ++h) impl_->hint_row(rows16[h]);
 #endif
     }
 }
@@ -766,6 +905,9 @@ void PleTable::close() {
     impl_->batch_pending = false;
     impl_->batch_rows.clear();
     impl_->batch_out_raw = nullptr;
+#endif
+#if defined(STRATA_PASCAL_PLE_CACHE)
+    impl_->release_cache();
 #endif
     impl_->reader.close();
     impl_->pending = false;
@@ -826,7 +968,7 @@ void PleTable::read_row(uint32_t row, float* out160) const {
         std::memset(out160, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
         return;
     }
-    impl_->decode(impl_->data + (size_t) row * impl_->rb, out160);
+    impl_->decode_mapped(row, out160);
     impl_->bytes_read += impl_->rb;
 }
 
@@ -852,12 +994,7 @@ bool PleTable::issue(const uint32_t* rows16) {
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
 #else
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
+        for (int h = 0; h < PLE_N_HEADS; ++h) impl_->hint_row(rows16[h]);
 #endif
     }
     impl_->pending = true;
@@ -1038,12 +1175,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
         }
         if (k > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), k, ranges, 0);
 #else
-        for (size_t i = a; i < b; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
+        for (size_t i = a; i < b; ++i) impl_->hint_row(rows[i]);
 #endif
     };
     // Parallelize large in-memory/mmap prompt batches (n >= 2048 rows = >= 128 tokens) across up to 8 CPU threads:
@@ -1066,7 +1198,7 @@ bool PleTable::gather_batch(const uint32_t* rows, size_t n_tokens, float* out, s
                 std::memset(dst, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
                 return false;
             }
-            impl_->decode(data + (size_t) row * rb, dst);
+            impl_->decode_mapped(row, dst);
             return true;
         };
         std::atomic<uint64_t> valid_rows{0};
@@ -1171,12 +1303,7 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
         }
         if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
 #else
-        for (size_t i = 0; i < n; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * PLE_ROW_BYTES);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + PLE_ROW_BYTES - p0), MADV_WILLNEED);
-        }
+        for (size_t i = 0; i < n; ++i) impl_->hint_row(rows[i]);
 #endif
     }
     for (size_t i = 0; i < n; ++i) {
@@ -1189,7 +1316,9 @@ bool PleTable::gather_raw_iq4nl(const uint32_t* rows, size_t n_tokens, uint8_t* 
                 std::memset(blk, 0, 2);
                 std::memset(blk + 2, 0x88, 16);
             }
-        } else std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        } else if (!impl_->copy_cached(rows[i], o)) {
+            std::memcpy(o, impl_->data + (size_t) rows[i] * PLE_ROW_BYTES, PLE_ROW_BYTES);
+        }
     }
     impl_->bytes_read += (uint64_t) n * PLE_ROW_BYTES;
     return true;
@@ -1231,12 +1360,7 @@ bool PleTable::issue_batch_raw(const uint32_t* rows, size_t n_tokens, uint8_t* o
         }
         if (!ranges.empty()) (void) PrefetchVirtualMemory(GetCurrentProcess(), (ULONG_PTR) ranges.size(), ranges.data(), 0);
 #else
-        for (size_t i = 0; i < n; ++i) {
-            if (rows[i] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows[i] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
+        for (size_t i = 0; i < n; ++i) impl_->hint_row(rows[i]);
 #endif
     }
     impl_->batch_pending = true;
@@ -1274,7 +1398,7 @@ bool PleTable::collect_batch_raw(std::string& err) {
         if (r >= impl_->n_rows) {
             if (iq4) fill_zero_iq4(o);
             else std::memset(o, 0, rb);
-        } else {
+        } else if (!impl_->copy_cached(r, o)) {
             std::memcpy(o, impl_->data + (size_t) r * rb, rb);
         }
     }
@@ -1415,12 +1539,7 @@ void PleTable::gather(const uint32_t* rows16, float* out2560) const {
         }
         if (n > 0) (void) PrefetchVirtualMemory(GetCurrentProcess(), n, ranges, 0);
 #else
-        for (int h = 0; h < PLE_N_HEADS; ++h) {
-            if (rows16[h] >= impl_->n_rows) continue;
-            const uintptr_t r0 = (uintptr_t) (impl_->data + (size_t) rows16[h] * impl_->rb);
-            const uintptr_t p0 = r0 & ~(uintptr_t) 4095;
-            (void) madvise((void*) p0, (size_t) (r0 + impl_->rb - p0), MADV_WILLNEED);
-        }
+        for (int h = 0; h < PLE_N_HEADS; ++h) impl_->hint_row(rows16[h]);
 #endif
     }
     // HEAD-SLOWEST, which is what `ggml_get_rows` does and what the source's own comment says: head h's 160

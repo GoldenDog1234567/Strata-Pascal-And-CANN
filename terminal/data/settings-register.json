@@ -68420,6 +68420,76 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PASCAL_PLE_VRAM_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/ngram.cpp",
+     "line": 786,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/ple_iq4nl_dequant_test.cpp",
+     "line": 68
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:177"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Linux sm_61 q4_lite: copy and verify up to 3072 MiB of the mapped IQ4_NL PLE table on a spare second sm_61 GPU. 0 disables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PASCAL_PLE_WARM_MIB",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/ngram.cpp",
+     "line": 787,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": "0",
+   "engine_sets": [
+    {
+     "file": "engine/src/kernels/ple_iq4nl_dequant_test.cpp",
+     "line": 68
+    }
+   ],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:174"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Linux sm_61 q4_lite: sequentially warm up to 8192 MiB from the end of the mapped IQ4_NL PLE table in reclaimable file cache. 0 disables.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PATTN_GATED",
    "backends": [
     "cuda-hip"
@@ -76523,7 +76593,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/ngram.cpp",
-     "line": 409,
+     "line": 475,
      "backend": "cuda-hip",
      "fn": "getenv"
     }

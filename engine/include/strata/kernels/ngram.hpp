@@ -219,6 +219,11 @@ public:
     bool gather_raw_bf16(const uint32_t* rows, size_t n_tokens, uint8_t* out) const;
 
 #if defined(STRATA_Q4_PLE_BATCH_BUILD)   // the q4_lite shape only (cmake/strata_geometry.cmake): the other builds keep this header as it was
+#if defined(STRATA_EXPERIMENTAL_SM60) && defined(__linux__) && !defined(STRATA_USE_HIP)
+    /// Optional mmap read-ahead and second-device cache, after the expert tiers have been filled.
+    /// The caller supplies the run's RAM floor and a live, limit-aware available-byte counter.
+    void warm_pascal_cache(uint64_t keep, uint64_t (*available)());
+#endif
     /// SpecMoEOff++ (STRATA_Q4_PLE_SPEC_BATCH): async raw-bytes batch prefetch + collect for speculative verify windows
     /// (supports BOTH Direct-IO NVMe and Mmap modes; for IQ4_NL tables, 72 B/row in q4_lite = 1.125 KiB/tok instead of 8 KiB FP32).
     bool is_iq4nl() const;

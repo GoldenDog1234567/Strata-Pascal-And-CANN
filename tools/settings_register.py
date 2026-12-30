@@ -367,6 +367,8 @@ def scan_engine():
                     backend, kind, dstate, dflt = "cuda", "int", None, "1"
                 elif name == "STRATA_PREFILL_DENSE_DP4A":
                     backend, kind, dstate, dflt = "cuda", "flag", None, None
+                elif name in ("STRATA_PASCAL_PLE_VRAM_MIB", "STRATA_PASCAL_PLE_WARM_MIB"):
+                    backend, kind, dstate, dflt = "cuda", "int", None, "0"
                 reads[name].append({
                     "file": rel, "line": i + 1,
                     "backend": backend,

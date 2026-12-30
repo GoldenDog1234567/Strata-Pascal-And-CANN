@@ -165,6 +165,26 @@ cmake --build --preset cuda-pascal-sm61 --target iq_multi_parity -j 1
 STRATA_PASCAL_IQ2=1 ./build/cuda-pascal-sm61/iq_multi_parity
 ```
 
+#### Qwen4 on a hard drive (Linux, sm_61)
+
+With `--ple-io mmap`, the engine can read ahead after loading the experts. This takes extra time at startup
+and may reduce random reads during requests. Both settings are off by default. Use the experimental Pascal
+`q4_lite` build and an IQ4_NL table. Keep the table file available throughout the run.
+
+- `STRATA_PASCAL_PLE_WARM_MIB=8192` reads up to 8,192 MiB from the end of the table into the Linux file
+  cache. It uses a 1 MiB buffer. The OS can reclaim these pages. The engine checks available RAM,
+  `--ram-keep-gib` and swap use during the read and can stop early.
+- `STRATA_PASCAL_PLE_VRAM_MIB=3072` copies up to 3,072 MiB from the start of the table to a spare sm_61
+  card and checks the bytes on the way back. Expose exactly two cards, main first. For example, use
+  `--gpu 1,0` if GPU 1 runs the model and GPU 0 is spare. The copy budget leaves 768 MiB for other uses
+  before allocation overhead. A failed allocation, check or transfer falls back to the file.
+
+You can use either setting alone. Enter whole MiB up to the limits above. An invalid value or `0` disables
+that setting. Use the first visible card as primary, without a layer split, peer tier or remote expert cache.
+Check `strata PLE cache:` in the log for the verified and warmed byte counts and time spent on each.
+`warm_bytes` counts bytes read, not bytes still in RAM. Compare the first run of a new prompt with a
+repeat. If new prompts still read from disk, try turning off read-ahead to save startup time.
+
 #### Mixed Pascal and Volta build
 
 ```sh

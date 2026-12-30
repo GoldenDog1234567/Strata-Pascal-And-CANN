@@ -17866,6 +17866,12 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+#if defined(STRATA_Q4_PLE_BATCH_BUILD) && defined(STRATA_EXPERIMENTAL_SM60) && defined(__linux__) && !defined(STRATA_USE_HIP)
+    // Warming before the expert fill would let the fill evict the table again. Never take a card
+    // assigned to a layer split, a peer tier or a remote expert cache.
+    if (o.ple_io == "mmap" && primary_device == 0 && o.layer_split.empty() && !peer_on(o) && !remote_any)
+        ple_table.warm_pascal_cache(o.ram_keep, [] { return strata::core::available_host_bytes().value_or(0); });
+#endif
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit STRATA_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
     auto share_default_ok = [&]() -> bool {
