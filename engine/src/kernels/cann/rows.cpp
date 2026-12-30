@@ -3,6 +3,54 @@
 using namespace AscendC;
 using namespace strata_cann;
 
+extern "C" __global__ __aicore__ void strata_hit_select(GM_ADDR ids, GM_ADDR resident, GM_ADDR slots,
+                                                       GM_ADDR indices, GM_ADDR count, uint32_t k, uint32_t experts) {
+    auto src = buffer<int32_t>(ids, k);
+    auto table = buffer<int32_t>(resident, experts);
+    auto slot = buffer<int32_t>(slots, k);
+    auto dst = buffer<int32_t>(indices, k);
+    auto hits = buffer<int32_t>(count, 1);
+    int32_t n = 0;
+    for (uint32_t i = 0; i < k; ++i) {
+        const uint32_t id = src.GetValue(i);
+        if (id >= experts) continue;
+        const int32_t s = table.GetValue(id);
+        if (s < 0) continue;
+        slot.SetValue(n, s);
+        dst.SetValue(n++, i);
+    }
+    hits.SetValue(0, n);
+    DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE>(hits);
+}
+
+extern "C" __global__ __aicore__ void strata_hit_add(GM_ADDR parts, GM_ADDR hits, GM_ADDR indices,
+                                                    GM_ADDR count, uint32_t cap, uint32_t width) {
+    const uint32_t n = buffer<uint32_t>(count, 1).GetValue(0);
+    if (!n || n > cap) return;
+    TPipe pipe;
+    TQue<TPosition::VECIN, 1> input;
+    TQue<TPosition::VECOUT, 1> output;
+    pipe.InitBuffer(input, 1, 2 * width * sizeof(float));
+    pipe.InitBuffer(output, 1, width * sizeof(float));
+    for (uint32_t i = GetBlockIdx(); i < n; i += GetBlockNum()) {
+        const uint32_t row = buffer<uint32_t>(indices, n).GetValue(i);
+        if (row >= cap) continue;
+        auto dst = buffer(parts, cap * width)[row * width];
+        auto src = input.AllocTensor<float>();
+        DataCopy(src, dst, width);
+        DataCopy(src[width], buffer(hits, cap * width)[row * width], width);
+        input.EnQue(src);
+        auto in = input.DeQue<float>();
+        auto out = output.AllocTensor<float>();
+        Add(out, in, in[width], width);
+        input.FreeTensor(in);
+        output.EnQue(out);
+        auto result = output.DeQue<float>();
+        DataCopy(dst, result, width);
+        output.FreeTensor(result);
+    }
+}
+
 // A group can contain fewer than 32 bytes of codes (e.g. 16 S2 codes).
 // Read whole packed words and individual metadata values, never padded rows.
 extern "C" __global__ __aicore__ void strata_embedding(GM_ADDR codes, GM_ADDR scales, GM_ADDR offsets,

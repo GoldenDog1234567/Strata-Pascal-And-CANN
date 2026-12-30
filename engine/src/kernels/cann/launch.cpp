@@ -3,17 +3,22 @@
 #include "strata/kernels/dequant_s2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/kernels/s_gemv.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/kernels/shared_expert.hpp"
 #include "fp32.hpp"
+#include "s2.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <stdexcept>
@@ -22,11 +27,17 @@
 #ifdef ASCENDC_CPU_DEBUG
 #include "tikicpulib.h"
 extern "C" void strata_fp32(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, uint32_t, float, float);
+extern "C" void strata_gr(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, float, uint32_t);
 extern "C" void strata_gdn_conv(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t);
 extern "C" void strata_gdn_step(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
                                 uint32_t, uint32_t, uint32_t);
 extern "C" void strata_to_16(uint8_t*, uint8_t*, uint32_t, uint32_t);
-extern "C" void strata_quant(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t);
+extern "C" void strata_quant(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+                             uint32_t, uint32_t, uint32_t);
+extern "C" void strata_expert(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*,
+                              uint32_t, uint32_t, uint32_t, uint64_t, uint32_t, uint32_t, uint32_t);
+extern "C" void strata_hit_select(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t);
+extern "C" void strata_hit_add(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t);
 extern "C" void strata_shared_scale(uint8_t*, uint8_t*, uint8_t*, uint32_t);
 extern "C" void strata_dequant(uint8_t*, uint8_t*, uint32_t, uint32_t);
 extern "C" void strata_q8_gemv(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t,
@@ -46,13 +57,18 @@ extern "C" void strata_index_append(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint
 extern "C" void strata_index(uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t, uint32_t,
                              uint32_t, uint32_t, uint32_t);
 extern "C" void strata_topk(uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t);
+extern "C" void strata_greedy(uint8_t*, uint8_t*, uint32_t, uint32_t);
 #else
 #include "acl/acl.h"
 #include "aclrtlaunch_strata_fp32.h"
+#include "aclrtlaunch_strata_gr.h"
 #include "aclrtlaunch_strata_gdn_conv.h"
 #include "aclrtlaunch_strata_gdn_step.h"
 #include "aclrtlaunch_strata_to_16.h"
 #include "aclrtlaunch_strata_quant.h"
+#include "aclrtlaunch_strata_expert.h"
+#include "aclrtlaunch_strata_hit_select.h"
+#include "aclrtlaunch_strata_hit_add.h"
 #include "aclrtlaunch_strata_shared_scale.h"
 #include "aclrtlaunch_strata_dequant.h"
 #include "aclrtlaunch_strata_q8_gemv.h"
@@ -67,6 +83,7 @@ extern "C" void strata_topk(uint8_t*, uint8_t*, uint8_t*, uint32_t, uint32_t);
 #include "aclrtlaunch_strata_index_append.h"
 #include "aclrtlaunch_strata_index.h"
 #include "aclrtlaunch_strata_topk.h"
+#include "aclrtlaunch_strata_greedy.h"
 #endif
 
 namespace strata::kernels {
@@ -107,7 +124,7 @@ void finish(aclError rc, const char* name, void* stream) {
 void launch(Op op, float* dst, const float* x, const float* other, const float* w,
             int64_t rows, int64_t cols, float factor, float eps, void* stream) {
     if (rows <= 0 || cols <= 0) return;
-    const bool rowwise = op == rms || op == weighted_rms || op == l2 || op == out_norm || op == decay_gate;
+    const bool rowwise = op == rms || op == weighted_rms || op == stream_rms || op == l2 || op == out_norm || op == decay_gate;
     const auto limit = op == decay_gate || op == out_norm ? tile : max_width;
     if (cols % 8 || (rowwise && cols > limit) || rows > UINT32_MAX / cols)
         throw std::invalid_argument("CANN: invalid FP32 row width or element count");
@@ -116,7 +133,7 @@ void launch(Op op, float* dst, const float* x, const float* other, const float* 
     const uint32_t width = rowwise ? static_cast<uint32_t>(cols) : tile;
     const uint32_t kind = op;
     auto *src = gm(x), *out = gm(dst);
-    auto* aux = gm(third || op == add || op == weighted_rms ? other : x);
+    auto* aux = gm(third || op == add || op == weighted_rms || op == stream_rms ? other : x);
     auto* extra = gm(third ? w : x);
     CANN_RUN(strata_fp32, cores(n, width), stream, src, aux, extra, out, kind, n, width, factor, eps);
 }
@@ -136,7 +153,8 @@ void check_q8(int64_t n, bool k) {
 }
 
 void quantize(const float* x, int64_t n, uint8_t* a, uint8_t* b, uint16_t* c, uint32_t images, void* stream,
-              const float* up = nullptr, float* products = nullptr) {
+              const float* up = nullptr, float* products = nullptr, float* scales = nullptr,
+              const int32_t* hits = nullptr, uint32_t per_hit = 0) {
     if (n <= 0 || !images) return;
     if (images == bf) return to_16(x, c, n, 1, stream);
     check_q8(n, images & q8k);
@@ -145,9 +163,12 @@ void quantize(const float* x, int64_t n, uint8_t* a, uint8_t* b, uint16_t* c, ui
     auto* small = images & q80 ? gm(a) : src;
     auto* large = images & q8k ? gm(b) : src;
     auto* bits = images & bf ? gm(c) : src;
-    auto *other = images & swilu ? gm(up) : src, *dst = images & swilu ? gm(products) : src;
-    CANN_RUN(strata_quant, cores(count, images & (bf | q8k) ? 256 : 32), stream, src, small, large, bits,
-             other, dst, count, images);
+    const bool fused = (images & swilu) && !(images & interleaved);
+    auto *other = fused ? gm(up) : src, *dst = fused ? gm(products) : src;
+    auto *d = images & scaled ? gm(scales) : src, *active = hits ? gm(hits) : src;
+    const uint32_t step = images & (bf | q8k | scaled) ? 256 : 32;
+    CANN_RUN(strata_quant, cores(count, step), stream, src, small, large, bits,
+             other, dst, d, active, count, images, per_hit);
 }
 
 void dequantize(const uint8_t* blocks, float* x, int64_t n, uint32_t k, void* stream) {
@@ -291,6 +312,16 @@ void quantize_q8_0(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     quantize(x, n, blocks, nullptr, nullptr, q80, stream);
 }
 
+void quantize_q8_0_scaled(const float* x, uint8_t* blocks, float* scales, int64_t n, void* stream) {
+    quantize(x, n, blocks, nullptr, nullptr, q80 | scaled, stream, nullptr, nullptr, scales);
+}
+
+void swilu_quantize_q8_0_scaled(const float* gate, const float* up, float* products, int64_t n, int kind,
+                                uint8_t* blocks, float* scales, void* stream) {
+    if (kind != 0 && kind != 1) throw std::invalid_argument("CANN: unsupported SwiGLU arithmetic");
+    quantize(gate, n, blocks, nullptr, nullptr, q80 | swilu | scaled, stream, up, products, scales);
+}
+
 void quantize_q8_K(const float* x, uint8_t* blocks, int64_t n, void* stream) {
     quantize(x, n, nullptr, blocks, nullptr, q8k, stream);
 }
@@ -346,9 +377,9 @@ void s_gemv_q8k_split(const uint8_t* x, const uint8_t* codes, const float* scale
 void bf16_gemv_pair(const uint16_t* x, const uint16_t* w1, float* y1, int64_t n1, const uint16_t* w2,
                     float* y2, int64_t n2, int64_t n_in, void* stream) {
     if (n_in <= 0 || (!n1 && !n2)) return;
-    if (n_in % 16 || n_in > max_width || n1 < 0 || n2 < 0 || n1 % 8 || n2 % 8 ||
+    if (n_in % 16 || n_in > 2 * max_width || n1 < 0 || n2 < 0 || (n1 % 8 && (n1 > 8 || n2)) || (n2 % 8 && n2 > 8) ||
         n1 > UINT32_MAX / n_in || n2 > UINT32_MAX / n_in)
-        throw std::invalid_argument("CANN: BF16 GEMV needs aligned matrices with width <= 8192");
+        throw std::invalid_argument("CANN: invalid BF16 GEMV shape or unaligned non-final output");
     const uint32_t width = n_in, rows = n1, rows2 = n2;
     auto *src = gm(x), *a = gm(n1 ? w1 : w2), *b = gm(n2 ? w2 : w1);
     auto *out = gm(n1 ? y1 : y2), *out2 = gm(n2 ? y2 : y1);
@@ -371,6 +402,56 @@ void bf16_gemv_split(const uint16_t* x, const uint16_t* w, float* y, int64_t n_i
 void rms_norm_weighted(float* x, const float* w, int64_t rows, int64_t cols, float eps, void* stream) {
     if (cols <= 0) return;
     launch(w ? weighted_rms : rms, x, x, w, nullptr, rows, cols, 1.0f / static_cast<float>(cols), eps, stream);
+}
+
+size_t gr_workspace_init(const GrShapes& s, void* base, GrWorkspace& out) {
+    // Bound dimensions before multiplying. All five regions are whole DMA blocks.
+    if (s.hc < 1 || s.hc > 8 || s.n_embd < 1 || s.n_embd > max_width || s.n_embd % 8 ||
+        s.hc * s.n_embd > 2 * max_width || (s.hc * s.n_embd) % 16 ||
+        s.hc_lr < 1 || s.hc_lr > 2 * max_width || s.hc_lr % 16 || uintptr_t(base) % 16)
+        throw std::invalid_argument("CANN: invalid GR shape or workspace alignment");
+    const size_t n = s.hc * s.n_embd, rank = s.hc_lr;
+    out = {};
+    auto take = [&](size_t bytes) -> void* {
+        const size_t off = out.bytes;
+        out.bytes += bytes;
+        return base ? static_cast<uint8_t*>(base) + off : nullptr;
+    };
+    out.xn = static_cast<float*>(take(n * sizeof(float)));
+    out.xq = static_cast<uint16_t*>(take(n * sizeof(uint16_t)));
+    out.lq = static_cast<uint16_t*>(take(rank * sizeof(uint16_t)));
+    out.gated = static_cast<float*>(take(n * sizeof(float)));
+    out.lo = static_cast<float*>(take(rank * sizeof(float)));
+    return out.bytes;
+}
+
+void gr_read(const float* r, const float* norm, const uint16_t* down, const uint16_t* up,
+             const uint16_t* wi, float eps, const GrShapes& s, const GrWorkspace& ws,
+             float* mixed, float* inject, void* stream) {
+    GrWorkspace expected;
+    if (!ws.xn || ws.bytes < gr_workspace_init(s, ws.xn, expected) || ws.xq != expected.xq ||
+        ws.lq != expected.lq || ws.gated != expected.gated || ws.lo != expected.lo ||
+        !r || !norm || !down || !up || (wi && !inject) || !std::isfinite(eps) || eps < 0)
+        throw std::invalid_argument("CANN: invalid GR inputs or undersized workspace");
+    const uint32_t width = s.n_embd, hc = s.hc, n = width * hc, write = 0;
+    const float inv = 1.f / hc;
+    auto *x = gm(ws.xn), *gate = gm(ws.gated), *dst = gm(mixed);
+    launch(stream_rms, ws.xn, r, norm, nullptr, hc, width, 1.f / width, eps, stream);
+    f32_to_bf16_bulk(ws.xn, ws.xq, n, stream);
+    bf16_gemv_pair(ws.xq, down, ws.lo, s.hc_lr, wi, inject, wi ? hc : 0, n, stream);
+    scale_inplace(ws.lo, s.hc_lr, inv, stream);
+    silu_inplace(ws.lo, s.hc_lr, stream);
+    f32_to_bf16_bulk(ws.lo, ws.lq, s.hc_lr, stream);
+    bf16_gemv(ws.lq, up, ws.gated, s.hc_lr, n, stream);
+    CANN_RUN(strata_gr, cores(width, tile), stream, x, gate, x, dst, width, hc, inv, write);
+}
+
+void gr_write(const float* r, const float* block, const float* inject, const GrShapes& s, float* out, void* stream) {
+    gr_workspace_bytes(s);
+    const uint32_t width = s.n_embd, hc = s.hc, write = 1;
+    const float inv = 1.f / hc;
+    auto *x = gm(r), *value = gm(block), *gate = gm(inject), *dst = gm(out);
+    CANN_RUN(strata_gr, cores(width, tile), stream, x, value, gate, dst, width, hc, inv, write);
 }
 
 void gdn_l2_norm(float* x, int64_t rows, int64_t cols, float eps, void* stream) {
@@ -430,6 +511,70 @@ void dequant_s2(const uint8_t* codes, const float* scales, float* out, int64_t b
     if (blocks <= 0) return;
     if (blocks > UINT32_MAX / 64) throw std::invalid_argument("CANN: S2 element count overflow");
     embedding_gather(codes, scales, nullptr, blocks * 64, 2, -1, 64, out, nullptr);
+}
+
+void moe_hit_select(const int32_t* ids, const int32_t* resident, int k, int experts, int32_t* slot,
+                    int32_t* dst, int32_t* count, void* stream) {
+    if (k < 0 || k > 64 || experts < k) throw std::invalid_argument("CANN: invalid hit list");
+    auto *n = gm(count), *x = k ? gm(ids) : n, *table = k ? gm(resident) : n;
+    auto *slots = k ? gm(slot) : n, *indices = k ? gm(dst) : n;
+    const uint32_t width = k, total = experts;
+    CANN_RUN(strata_hit_select, 1u, stream, x, table, slots, indices, n, width, total);
+}
+
+uint64_t moe_hit_grouped_scratch_bytes(int64_t cap, int64_t width, int64_t ff) {
+    if (cap < 0 || cap > 64 || width <= 0 || width > max_width || width % 128 ||
+        ff <= 0 || ff > max_width || ff % 128)
+        throw std::invalid_argument("CANN: invalid S2 hit capacity or expert geometry");
+    const size_t chunks = cap * ff / 32;
+    return cap * 2 * ff * sizeof(float) + ((chunks * q80_bytes + 31) & ~31ull) + chunks * sizeof(float);
+}
+
+void CannS2::grouped(const uint8_t* base, const int32_t* slot, const int32_t* dst, const int32_t* count,
+                     int64_t capacity, int64_t pitch, const uint8_t* x, void* scratch, float* out, void* stream,
+                     const float* scales) const {
+    if (!capacity) return;
+    const auto size = moe_hit_grouped_scratch_bytes(capacity, width, ff);
+    if (pitch < int64_t(bytes()) || pitch > UINT32_MAX || pitch % 2 || uintptr_t(scratch) % 4)
+        throw std::invalid_argument("CANN: invalid S2 blob stride or scratch");
+    const uint32_t cap = capacity, active = count != nullptr, fp32 = scales != nullptr;
+    const uint64_t stride = pitch;
+    auto *arena = gm(base), *slots = gm(slot), *indices = gm(dst), *hits = count ? gm(count) : slots;
+    auto *input = gm(x), *d = scales ? gm(scales) : input, *result = gm(out), *gu = gm(scratch);
+    auto* blocks = gu + cap * 2 * ff * sizeof(float);
+    auto* mid = reinterpret_cast<float*>(gu + size) - cap * (ff / 32);
+    auto project = [&](uint32_t down, uint32_t width, uint32_t rows, uint8_t* src, uint8_t* mult, uint8_t* y) {
+        auto *codes = arena + (down ? down_codes() : cpu::O_GU_CODES);
+        auto *weights = arena + (down ? down_scales() : gu_scales());
+        CANN_RUN(strata_expert, cores(rows, 8), stream, src, mult, codes, weights, slots, indices, hits, y,
+                 width, rows, cap, stride, active, down, fp32);
+    };
+    project(0, width, 2 * ff, input, d, gu);
+    quantize(reinterpret_cast<float*>(gu), cap * ff, blocks, nullptr, nullptr,
+             q80 | swilu | interleaved | (fp32 ? scaled : 0u), stream, nullptr, nullptr, mid, count, count ? ff : 0);
+    project(1, ff, width, blocks, gm(mid), result);
+}
+
+void moe_hit_grouped_s2(const uint8_t* base, const int32_t* slots, const int32_t* dst, int64_t hits,
+                        int64_t bytes, const uint8_t* x, void* scratch, float* out, void* stream, const float* scales) {
+    cann_s2.grouped(base, slots, dst, nullptr, hits, bytes, x, scratch, out, stream, scales);
+}
+
+void moe_hit_grouped_s2_dev(const uint8_t* base, const int32_t* slots, const int32_t* dst, const int32_t* count,
+                            int64_t cap, int64_t bytes, const uint8_t* x, void* scratch, float* out,
+                            void* stream, const float* scales) {
+    if (cap) gm(count);
+    cann_s2.grouped(base, slots, dst, count, cap, bytes, x, scratch, out, stream, scales);
+}
+
+void moe_hit_add(float* parts, const float* hit_out, const int32_t* dst, const int32_t* count,
+                 int64_t cap, int64_t n_embd, void* stream) {
+    if (!cap) return;
+    if (cap < 0 || cap > 64 || n_embd < 1 || n_embd > max_width || n_embd % 8)
+        throw std::invalid_argument("CANN: invalid hit add shape");
+    auto *y = gm(parts), *x = gm(hit_out), *indices = gm(dst), *n = gm(count);
+    const uint32_t k = cap, width = n_embd;
+    CANN_RUN(strata_hit_add, cores(k), stream, y, x, indices, n, k, width);
 }
 
 uint64_t shared_expert_scratch_bytes(int64_t n_ff) {
@@ -494,6 +639,17 @@ void router_top10(const float* logits, int tokens, int experts, int k, int* ids,
     const uint32_t n = tokens, width = experts, count = k;
     auto *src = gm(logits), *order = gm(ids), *out = gm(weights);
     CANN_RUN(strata_router, k < 8 ? 1u : cores(n), stream, src, order, out, n, width, count);
+}
+
+void sample_tokens(const float* logits, int tokens, int vocab, const int*, int history_len,
+                   const SamplerParams& p, int* out, void* stream) {
+    if (tokens <= 0) return;
+    if (vocab < 1 || uint32_t(tokens) > UINT32_MAX / uint32_t(vocab) || p.logit_bias ||
+        (history_len && p.penalty_last_n > 0) || (!p.greedy && !sampler_temperature_greedy(p.temperature)))
+        throw std::invalid_argument("CANN: expected greedy sampling without penalties or logit bias");
+    auto *x = gm(logits), *y = gm(out);
+    const uint32_t rows = tokens, width = vocab;
+    CANN_RUN(strata_greedy, 1u, stream, x, y, rows, width);
 }
 
 void qsa_step_fill(int32_t* host, int64_t pos, const QsaShapes& s) {

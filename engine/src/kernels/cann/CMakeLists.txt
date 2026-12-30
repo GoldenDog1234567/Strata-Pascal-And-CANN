@@ -38,10 +38,32 @@ else()
   target_link_libraries(strata_kernels_cann PUBLIC strata_ascendc)
 endif()
 
+option(STRATA_CANN_DECODE "Build the experimental Flash-Next Q2_0 token decoder" OFF)
+if(STRATA_CANN_DECODE)
+  set(core ${PROJECT_SOURCE_DIR}/src/core)
+  add_library(strata_cann_decode STATIC ${core}/cann/runtime.cpp ${core}/cann/decode.cpp
+              ${core}/layout.cpp ${core}/weights.cpp)
+  target_compile_definitions(strata_cann_decode PRIVATE STRATA_USE_CANN=1)
+  target_link_libraries(strata_cann_decode PUBLIC strata_kernels_cann)
+  add_executable(strata-cann-decode ${core}/cann/main.cpp)
+  target_link_libraries(strata-cann-decode PRIVATE strata_cann_decode)
+  if(STRATA_BUILD_TESTS)
+    add_executable(cann_decode_test ${PROJECT_SOURCE_DIR}/tests/core/cann_decode_test.cpp)
+    target_include_directories(cann_decode_test PRIVATE ${core})
+    target_link_libraries(cann_decode_test PRIVATE strata_cann_decode)
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/decode")
+    file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
+    add_test(NAME cann_${STRATA_CANN_MODE}_runtime COMMAND cann_decode_test runtime
+             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/runtime")
+    add_test(NAME cann_${STRATA_CANN_MODE}_decode COMMAND cann_decode_test
+             WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/decode")
+  endif()
+endif()
+
 if(STRATA_BUILD_TESTS)
   add_executable(cann_parity ${PROJECT_SOURCE_DIR}/tests/kernels/cann_parity.cpp)
   target_link_libraries(cann_parity PRIVATE strata_kernels_cann)
-  foreach(group fp32 rows projection gdn quant gemv attention router kv indexer topk shared)
+  foreach(group fp32 rows projection gdn quant gemv attention router kv indexer topk shared gr scaled greedy hits)
     # The simulator writes per-core instruction traces to its working directory.
     file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${group}")
     add_test(NAME cann_${STRATA_CANN_MODE}_${group} COMMAND cann_parity ${group}

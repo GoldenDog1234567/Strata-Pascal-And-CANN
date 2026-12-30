@@ -1,7 +1,8 @@
-# Ascend 310P kernels (experimental)
+# Ascend 310P kernels and token decoder (experimental)
 
 `STRATA_ENABLE_CANN=ON` builds the `strata_kernels_cann` library and a standalone parity test.
-It does not build a model runner. The port targets the 310P AI Core (`dav-m200`, `NPU_ARCH=2002`).
+Add `STRATA_CANN_DECODE=ON` to build the Qwen3.8-Flash-Next Q2_0 decoder. The port targets the
+310P AI Core (`dav-m200`, `NPU_ARCH=2002`). It is a separate build from the app and server.
 
 ## Build and test
 
@@ -30,7 +31,8 @@ shell. On a driverless x86-64 host, if `libascend_hal.so` is missing, append the
 only. Use the real driver on hardware. For a library-only build, set `-DSTRATA_BUILD_TESTS=OFF`.
 
 CTest runs `fp32`, `rows`, `projection`, `gdn`, `quant`, `gemv`, `attention`, `router`, `kv`,
-`indexer`, `topk` and `shared` separately. To run just the indexer and selection tests:
+`indexer`, `topk`, `shared`, `gr`, `scaled`, `greedy` and `hits` separately. The decoder adds
+`runtime` and `decode`. To run just the indexer and selection tests:
 
 ```sh
 ctest --test-dir "$build" -V -R '_(indexer|topk)$'
@@ -38,6 +40,38 @@ ctest --test-dir "$build" -V -R '_(indexer|topk)$'
 
 Each group has its own directory for the simulator's traces. Allow time for the two full
 GDN steps. A simulator timeout gives no result for the remaining comparisons.
+
+## Token decoder
+
+Configure with `-DSTRATA_CANN_DECODE=ON` in addition to the options above. The
+[C++ API](../engine/include/strata/core/cann_decode.hpp) and `strata-cann-decode` use token IDs.
+For example, on a device host with an `npu` build and a prepared pack:
+
+```sh
+"$build/src/kernels/cann/strata-cann-decode" /path/to/pack --device 0 --context 2048 \
+    --slots 2 --max-new 8 123 456
+```
+
+The last two numbers are example prompt IDs. The program prints one generated ID per line.
+`--eos ID` stops after printing that ID. The prompt is processed one token at a time. The
+prompt length plus `--max-new` minus one must fit `--context` (1–32,768). There is no tokenizer,
+batched prefill or speculative decoding here. Sampling is greedy without penalties or logit bias.
+
+* Use the standard planar pack (`index.txt`, `dense.bin`, `embd.bin`, `experts.bin`) from
+  [strata_pack.py](../terminal/tools/strata_pack.py) and [pack_index.py](../terminal/tools/pack_index.py).
+  The decoder expects the compiled 48-layer geometry, BF16 GR and indexer projections, an affine
+  embedding and a Q8_K-activation output head. Native expert packs and re-quantized GR are unsupported.
+* Dense weights, GDN history and state, FP16 paged KV, a contiguous indexer pool and work buffers
+  stay on device. `--slots N` loads the first N of each layer's ten routes into reusable device slots
+  each step (default 10). The host computes the other routes synchronously from the same Q8 bytes and
+  FP32 scales. This reads `experts.bin` each step; there is no persistent expert cache.
+* Each decoder owns its context and stream. Use one caller at a time per decoder. `step(id, false)`
+  advances the prompt without running the output head. Call `reset()` before reusing an interrupted
+  sequence. Cancellation is checked between layers; it cannot interrupt an in-flight device kernel.
+* `cpu` is for reduced tests only. It rejects a total device budget above `UINT32_MAX` bytes.
+  The [decoder test](../engine/tests/core/cann_decode_test.cpp) builds a small synthetic pack and
+  checks GDN and QSA against a scalar reference. It does not establish full-pack compatibility,
+  generation quality or throughput on hardware.
 
 ## Operator contracts
 
@@ -72,9 +106,14 @@ accept up to 2,048.
   The element count must be a multiple of 16.
 * [`bf16_gemv`, `bf16_gemv_split`, `bf16_gemv_pair`](../engine/include/strata/kernels/bf16_gemv.hpp)
   expand BF16 activation and weight bits to FP32 for vector reduction. The input width is a multiple
-  of 16 up to 8,192. Each output count is a multiple of eight. The pair shares one activation;
-  either matrix may have zero rows. The split entry accepts a power-of-two thread count but uses
+  of 16 up to 16,384. Each output count is a multiple of eight, except that the last nonempty
+  matrix can have 1–7 rows. The pair shares one activation; either matrix may have zero rows.
+  The split entry accepts a power-of-two thread count but uses
   the same AI Core reduction. These are the BF16-activation entry points, not CUDA FP32 MMVF.
+* [`gr_read` and `gr_write`](../engine/include/strata/kernels/gr.hpp) use a caller-owned workspace
+  sized by `gr_workspace_bytes` and bound by `gr_workspace_init`. The read normalizes each stream
+  separately, rounds the projection inputs to BF16 and mixes the gated FP32 streams. A null Inject
+  matrix leaves the Inject output untouched. The residual write can update the input in place.
 * `embedding_gather` decodes an already selected row of low-bit-first 2-, 4- or 8-bit codes.
   Each group has a scale and an optional offset. Group sizes are multiples of 16 up to 2,048.
   The row must contain whole groups. [`dequant_s2`](../engine/include/strata/kernels/dequant_s2.hpp)
@@ -107,8 +146,16 @@ accept up to 2,048.
 * [`shared_expert`](../engine/include/strata/kernels/shared_expert.hpp) uses each canonical form's
   `act_kind` to select Q8_0 or Q8_K independently for gate, up and down. It multiplies the down
   projection by `sigmoid(dot(x_bf16, gate_inp_bf16))`. Allocate `shared_expert_scratch_bytes(n_ff)`
-  on the device before calling it. Native CUDA weight formats and grouped routed expert blobs
-  are not supported.
+  on the device before calling it. The 640-wide down projection uses Q8_0.
+* `quantize_q8_0_scaled` and `swilu_quantize_q8_0_scaled` also write one FP32 scale per block.
+  They multiply by the FP32 reciprocal and round halves away from zero. Ordinary Q8_0 rounds
+  to nearest even. Both keep the FP16 block header.
+* [`moe_hit_select`, `moe_hit_grouped_s2_dev` and `moe_hit_add`](../engine/include/strata/kernels/s2_expert_grouped.hpp)
+  preserve the original route ranks. Supply a valid slot table, `cap` output rows, and scratch sized
+  by `moe_hit_grouped_scratch_bytes`. The static-count variant takes a hit count, not the number of
+  destination rows. The blob holds interleaved Gate/Up codes, Down codes and FP16 scale planes.
+  Optional FP32 activation scales replace the Q8 headers for both projections. Add hits to zeroed
+  rows beside the host results, then call `moe_combine` once to apply routing weights.
 
 ### QSA decode
 

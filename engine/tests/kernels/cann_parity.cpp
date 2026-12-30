@@ -2,16 +2,20 @@
 #include "strata/artifact/dequant.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/dequant_s2.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
 #include "strata/kernels/gdn.hpp"
+#include "strata/kernels/gr.hpp"
 #include "strata/kernels/kv_stream.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/router_top10.hpp"
 #include "strata/kernels/s2_gemv_q8.hpp"
+#include "strata/kernels/s2_expert_grouped.hpp"
+#include "strata/kernels/sampler.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/shared_expert.hpp"
 
@@ -81,11 +85,9 @@ struct Buffer {
 #endif
         return got;
     }
-    void compare(const char* name, const std::vector<T>& expected, void* stream, double tol = 0) const {
-        if (expected.size() * sizeof(T) != bytes) throw std::logic_error("unexpected reference size");
-        const auto got = download(stream);
+    static void compare_values(const char* name, const T* got, const std::vector<T>& expected, double tol = 0) {
         if (tol == 0) {
-            for (size_t i = 0; i < got.size(); ++i) {
+            for (size_t i = 0; i < expected.size(); ++i) {
                 if (std::memcmp(&got[i], &expected[i], sizeof(T)) != 0)
                     throw std::runtime_error(std::string(name) + ": bit mismatch at " + std::to_string(i) +
                         ", got " + std::to_string(got[i]) + ", expected " + std::to_string(expected[i]));
@@ -104,6 +106,10 @@ struct Buffer {
             worst = std::max(worst, error);
         }
         std::printf("%s: max abs error %.3g\n", name, worst);
+    }
+    void compare(const char* name, const std::vector<T>& expected, void* stream, double tol = 0) const {
+        if (expected.size() * sizeof(T) != bytes) throw std::logic_error("unexpected reference size");
+        compare_values(name, download(stream).data(), expected, tol);
     }
 };
 
@@ -438,6 +444,280 @@ template <typename Call>
 void expect_invalid(Call call) {
     try { call(); } catch (const std::invalid_argument&) { return; }
     throw std::runtime_error("invalid launch accepted");
+}
+
+void test_gr(int width, int hc, int rank, void* stream) {
+    const GrShapes s{width, hc, rank};
+    const int n = width * hc;
+    const size_t bytes = gr_workspace_bytes(s);
+    Buffer storage{Floats(bytes / 4 + 8, guard)};
+    GrWorkspace ws;
+    gr_workspace_init(s, storage.ptr, ws);
+    if (ws.bytes != bytes || bytes != size_t(10 * n + 6 * rank)) throw std::logic_error("GR scratch size");
+    expect_invalid([&] { gr_workspace_bytes({INT64_MAX, 4, 320}); });
+    expect_invalid([&] { GrWorkspace bad; gr_workspace_init(s, storage.ptr + 1, bad); });
+    auto matrix = [](int count, uint32_t seed, float scale) {
+        Bits result(count);
+        for (auto& v : result) {
+            seed = 1664525 * seed + 1013904223;
+            v = bf16_from_f32((int(seed >> 24) - 128) * scale / 128);
+        }
+        return result;
+    };
+    auto down = matrix(n * rank, 12, 3.f / std::sqrt(n));
+    auto up = matrix(rank * n, 73, 2.f / std::sqrt(rank));
+    auto wi = matrix(hc * n, 91, 2.f / std::sqrt(n));
+    Buffer wd(down), wu(up), inj(wi);
+    auto r = signal(n, .15), norm = signal(n, .7, .4), block = signal(width, .47, .3);
+    for (int i = 0; i < n; ++i) { r[i] *= i / width + 1; norm[i] += 1; }
+    Floats mix(width + 8, guard), injection(hc + 8, guard), next(n + 8, guard);
+    Buffer residual(r), gamma(norm), value(block), mixed(mix), inject(injection), result(next);
+    auto short_ws = ws;
+    --short_ws.bytes;
+    expect_invalid([&] { gr_read(residual.ptr, gamma.ptr, wd.ptr, wu.ptr, inj.ptr, eps, s, short_ws,
+                                 mixed.ptr, inject.ptr, stream); });
+    auto dot = [](const Bits& weights, int row, const Bits& x) {
+        double sum = 0;
+        for (size_t j = 0; j < x.size(); ++j)
+            sum += double(f32_from_bf16(weights[row * x.size() + j])) * f32_from_bf16(x[j]);
+        return float(sum);
+    };
+    for (int step = 0; step < (width == 2560 ? 1 : 3); ++step) {
+        auto* src = step ? result.ptr : residual.ptr;
+        const bool head = step == 2;
+        gr_read(src, gamma.ptr, wd.ptr, wu.ptr, head ? nullptr : inj.ptr, eps, s, ws, mixed.ptr, inject.ptr, stream);
+        const auto scratch = storage.download(stream);
+        Floats xn(n), lo(rank), gated(n);
+        Bits xq(n), lq(rank);
+        for (int c = 0; c < hc; ++c) {
+            double ss = 0;
+            for (int d = 0; d < width; ++d) { const double v = r[c * width + d]; ss += v * v; }
+            for (int d = 0; d < width; ++d) {
+                const int i = c * width + d;
+                xn[i] = float(r[i] * norm[i] / std::sqrt(ss / width + eps));
+                xq[i] = bf16_from_f32(scratch[i]);
+            }
+        }
+        Buffer<float>::compare_values("GR xn", scratch.data(), xn, 2e-6);
+        Bits actual(n + rank);
+        std::memcpy(actual.data(), scratch.data() + n, actual.size() * 2);
+        Buffer<uint16_t>::compare_values("GR rounded xn", actual.data(), xq);
+        const float* got_lo = scratch.data() + 2 * n + (rank + n) / 2;
+        for (int k = 0; k < rank; ++k) {
+            const float p = dot(down, k, xq) / hc;
+            lo[k] = p / (1.f + std::exp(-p));
+            lq[k] = bf16_from_f32(got_lo[k]);
+        }
+        Buffer<float>::compare_values("GR lo", got_lo, lo, 3e-6);
+        Buffer<uint16_t>::compare_values("GR rounded lo", actual.data() + n, lq);
+        Buffer<float>::compare_values("GR scratch guard", got_lo + rank, Floats(8, guard));
+        std::fill_n(mix.begin(), width, 0.f);
+        for (int i = 0; i < n; ++i) {
+            gated[i] = xn[i] / (1.f + std::exp(-dot(up, i, lq)));
+            mix[i % width] += gated[i] / hc;
+        }
+        Buffer<float>::compare_values("GR gated", got_lo - n, gated, 3e-6);
+        mixed.compare("GR mixed", mix, stream, 3e-6);
+        if (!head) for (int c = 0; c < hc; ++c) injection[c] = dot(wi, c, xq);
+        inject.compare("GR inject", injection, stream, 3e-6);
+        if (head) break;
+        gr_write(src, value.ptr, inject.ptr, s, result.ptr, stream);
+        for (int i = 0; i < n; ++i)
+            next[i] = r[i] + 2.f * block[i % width] / (1.f + std::exp(-injection[i / width] / hc));
+        result.compare("GR residual", next, stream, 4e-6);
+        if (!step) residual.compare("read-only GR input", r, stream);
+        r = result.download(stream);
+    }
+    Buffer zeros{Floats(hc)};
+    gr_write(result.ptr, value.ptr, zeros.ptr, s, result.ptr, stream);
+    for (int i = 0; i < n; ++i) r[i] += block[i % width];
+    result.compare("GR zero injection", r, stream);
+    gamma.compare("read-only gamma", norm, stream);
+    value.compare("read-only block", block, stream);
+    wd.compare("read-only down", down, stream);
+    wu.compare("read-only up", up, stream);
+    inj.compare("read-only inject", wi, stream);
+}
+
+Bytes scaled_reference(const Floats& x, Floats& scales, Floats& decoded) {
+    Bytes bytes(x.size() / 32 * 34 + 32, 0xa5);
+    scales.assign(x.size() / 32 + 8, guard);
+    decoded.resize(x.size());
+    for (size_t i = 0; i < x.size(); i += 32) {
+        float peak = 0;
+        for (int j = 0; j < 32; ++j) peak = std::max(peak, std::abs(x[i + j]));
+        const float d = scales[i / 32] = peak / 127.f;
+        const float inv = d ? 1.f / d : 0.f;
+        auto* block = bytes.data() + i / 32 * 34;
+        const uint16_t h = f16_from_f32(d);
+        std::memcpy(block, &h, 2);
+        for (int j = 0; j < 32; ++j) {
+            volatile float t = x[i + j] == 0 ? 0.f : x[i + j] * inv;
+            const int q = int(std::clamp(t + std::copysign(.5f, t), -127.f, 127.f));
+            block[2 + j] = uint8_t(q);
+            decoded[i + j] = q * d;
+        }
+    }
+    return bytes;
+}
+
+void test_scaled(int n, void* stream) {
+    auto x = signal(n, .2, 2.1), up = signal(n, .73);
+    std::fill_n(x.begin(), 32, 0.f);
+    if (n >= 128) {
+        x[32] = 127.f;
+        x[33] = .5f; x[34] = -.5f; x[35] = -2.5f; x[36] = 4.5f;
+        x[37] = std::nextafter(4.5f, 0.f); x[38] = std::nextafter(4.5f, 5.f);
+        for (int i = 64; i < 96; ++i) x[i] *= 0x1p-121f;
+        for (int i = 96; i < 128; ++i) x[i] *= 0x1p-65f;
+        // A rounded-to-zero scale, then a nonzero scale with an overflowing
+        // reciprocal. Zero lanes in either block must remain zero.
+        for (int j = 0; j < 32; ++j) {
+            x[128 + j] = (j - 16) * std::numeric_limits<float>::denorm_min();
+            x[160 + j] = (j - 16) * 0x1p-128f;
+        }
+    }
+    Floats scales, decoded;
+    auto ref = scaled_reference(x, scales, decoded);
+    Buffer data(x), w(up), d{Floats(scales.size(), guard)};
+    Buffer blocks{Bytes(ref.size(), 0xa5)};
+    quantize_q8_0_scaled(data.ptr, blocks.ptr, d.ptr, n, stream);
+    d.compare("Q8 expert scales", scales, stream);
+    blocks.compare("Q8 expert blocks", ref, stream);
+    data.compare("read-only scaled x", x, stream);
+    swilu_quantize_q8_0_scaled(data.ptr, w.ptr, data.ptr, n, 1, blocks.ptr, d.ptr, stream);
+    for (int i = 0; i < n; ++i) x[i] = x[i] / (1.f + std::exp(-x[i])) * up[i];
+    data.compare("expert SwiGLU", x, stream, 2e-6);
+    ref = scaled_reference(data.download(stream), scales, decoded);
+    blocks.compare("SwiGLU Q8 blocks", ref, stream);
+    d.compare("SwiGLU scales", scales, stream);
+    quantize_q8_0_scaled(data.ptr, blocks.ptr, d.ptr, n, stream);
+    blocks.compare("split Q8 blocks", ref, stream);
+    d.compare("split scales", scales, stream);
+    expect_invalid([&] { quantize_q8_0_scaled(data.ptr, blocks.ptr, d.ptr, n - 1, stream); });
+    expect_invalid([&] { quantize_q8_0_scaled(data.ptr, blocks.ptr, nullptr, n, stream); });
+}
+
+void test_hits(void* stream) {
+    using namespace cpu;
+    using cpu::H;
+    constexpr int k = 10;
+    const std::vector<int> route{9, 5, 19, 17, 3, 20, 1, 63, 24, 40};
+    std::vector<int> initial(k + 4, -9);
+    Buffer ids(route), slots(initial), dst(initial), count{std::vector<int>(4, -9)};
+    const auto size = moe_hit_grouped_scratch_bytes(k, H, FF);
+    Buffer scratch{Floats(size / 4 + 8, guard)};
+    expect_invalid([&] { moe_hit_grouped_scratch_bytes(INT64_MAX, H, FF); });
+    const auto x = signal(H, .39);
+    Floats scales, decoded;
+    auto blocks = scaled_reference(x, scales, decoded);
+    Floats unscaled;
+    Buffer input(q8_reference(x, false, unscaled));
+    // A hit must read the FP32 scales even if every block header is zero.
+    for (int i = 0; i < H / 32; ++i) blocks[i * 34] = blocks[i * 34 + 1] = 0;
+    Buffer poisoned(blocks);
+    Buffer d(scales);
+    Bytes blob(k * BLOB);
+    for (int slot = 0; slot < k; ++slot) {
+        auto* p = blob.data() + slot * BLOB;
+        for (size_t i = 0; i < O_GU_SCALES; ++i) p[i] = uint8_t(i * 137 + (i / 71) * 3 + slot * 51);
+        for (size_t i = O_GU_SCALES; i < BLOB; i += 2) {
+            const uint16_t h = f16_from_f32((int(i / 2 % 11) - 5) / 512.f);
+            std::memcpy(p + i, &h, 2);
+        }
+    }
+    Buffer arena(blob);
+    Floats expected(k * H + 8, guard);
+    Buffer result(expected);
+    auto select = [&](int n) {
+        std::vector<int> table(NE, -1), a = initial, b = initial;
+        for (int j = 0; j < n; ++j) {
+            const int rank = n <= 2 ? 3 + 4 * j : j;
+            table[route[rank]] = a[j] = n <= 2 ? 1 - j : k - 1 - j;
+            b[j] = rank;
+        }
+        Buffer resident(table);
+        moe_hit_select(ids.ptr, resident.ptr, k, NE, slots.ptr, dst.ptr, count.ptr, stream);
+        count.compare("hit count", {n, -9, -9, -9}, stream);
+        slots.compare("hit slots", a, stream);
+        dst.compare("hit ranks", b, stream);
+    };
+    auto reference = [&](int slot, int rank, bool fp32, int hit) {
+        const auto* p = blob.data() + slot * BLOB;
+        auto dot = [&](const Floats& act, int row, int width, size_t codes, size_t weights) {
+            double sum = 0;
+            for (int j = 0; j < width; ++j) {
+                const int i = row * width + j;
+                const int code = int((p[codes + i / 4] >> (2 * (j % 4))) & 3) - 1;
+                uint16_t h;
+                std::memcpy(&h, p + weights + 2 * (i / 64), 2);
+                sum += code * double(act[j]) * f32_from_f16(h);
+            }
+            return float(sum);
+        };
+        Floats gu(2 * FF), mid(FF), z, sd, act;
+        if (fp32) act = decoded;
+        else act = unscaled;
+        for (int i = 0; i < 2 * FF; ++i) gu[i] = dot(act, i, H, O_GU_CODES, O_GU_SCALES);
+        const auto tmp = scratch.download(stream);
+        Buffer<float>::compare_values("expert gate/up", tmp.data() + hit * 2 * FF, gu, 2e-6);
+        for (int i = 0; i < FF; ++i) mid[i] = gu[2*i] / (1.f + std::exp(-gu[2*i])) * gu[2*i+1];
+        if (fp32) scaled_reference(mid, sd, z);
+        else q8_reference(mid, false, z);
+        for (int i = 0; i < H; ++i) expected[rank * H + i] = dot(z, i, FF, O_D_CODES, O_D_SCALES);
+        Buffer<float>::compare_values("expert scratch guard", tmp.data() + size / 4, Floats(8, guard));
+    };
+    select(0);
+    auto run = [&] { moe_hit_grouped_s2_dev(arena.ptr, slots.ptr, dst.ptr, count.ptr, k, BLOB, poisoned.ptr,
+                                           scratch.ptr, result.ptr, stream, d.ptr); };
+    run();
+    result.compare("no hits", expected, stream);
+    select(1);
+    moe_hit_grouped_s2(arena.ptr, slots.ptr, dst.ptr, 1, BLOB, input.ptr, scratch.ptr, result.ptr, stream);
+    reference(1, 3, false, 0);
+    result.compare("one unscaled hit", expected, stream, 2e-6);
+    select(2);
+    run();
+    reference(1, 3, true, 0);
+    reference(0, 7, true, 1);
+    result.compare("grouped scaled hits", expected, stream, 2e-6);
+    auto parts = signal(k * H, .37);
+    Buffer rows(parts);
+    moe_hit_add(rows.ptr, result.ptr, dst.ptr, count.ptr, k, H, stream);
+    for (int rank : {3, 7}) for (int i = 0; i < H; ++i) parts[rank * H + i] += expected[rank * H + i];
+    rows.compare("hit add keeps misses", parts, stream, 2e-6);
+    select(k);
+    run();
+    for (int i = 0; i < k; ++i) reference(k - 1 - i, i, true, i);
+    result.compare("all ten scaled hits", expected, stream, 2e-6);
+    // The next token cannot reuse stale rows. Invalid device counts must
+    // leave the whole destination untouched, including the trailing guard.
+    Buffer invalid{std::vector<int>{k + 1}};
+    moe_hit_grouped_s2_dev(arena.ptr, slots.ptr, dst.ptr, invalid.ptr, k, BLOB, poisoned.ptr,
+                           scratch.ptr, rows.ptr, stream, d.ptr);
+    moe_hit_add(rows.ptr, result.ptr, dst.ptr, invalid.ptr, k, H, stream);
+    rows.compare("invalid hit count", parts, stream, 2e-6);
+    Buffer bad_rank{std::vector<int>{1}}, one{std::vector<int>{1}};
+    moe_hit_grouped_s2_dev(arena.ptr, slots.ptr, bad_rank.ptr, one.ptr, 1, BLOB, poisoned.ptr,
+                           scratch.ptr, rows.ptr, stream, d.ptr);
+    rows.compare("rank outside capacity", parts, stream, 2e-6);
+    arena.compare("read-only S2 blobs", blob, stream);
+    ids.compare("read-only routes", route, stream);
+}
+
+void test_greedy(void* stream) {
+    SamplerParams p;
+    for (int n : {3, 2051, 248320}) {
+        Floats x(n * 2, -9.f);
+        x[n - 1] = 5.f; x[n + 1] = x[2 * n - 1] = -1.f;
+        Buffer values(x);
+        Buffer out{std::vector<int>(4, -1)};
+        p.temperature = 1.e-6f;
+        sample_tokens(values.ptr, 2, n, nullptr, 0, p, out.ptr, stream);
+        out.compare("greedy token", {n - 1, 1, -1, -1}, stream);
+        p.temperature = 1.f;
+        expect_invalid([&] { sample_tokens(values.ptr, 2, n, nullptr, 0, p, out.ptr, stream); });
+    }
 }
 
 void test_quant(void* stream) {
@@ -1020,7 +1300,7 @@ void test_fp32(void* stream) {
     auto* bits = reinterpret_cast<uint16_t*>(src.ptr);
     auto* codes = reinterpret_cast<uint8_t*>(src.ptr);
     expect_invalid([&] { bf16_gemv_split(bits, bits, data.ptr, 80, 8, 3, stream); });
-    expect_invalid([&] { bf16_gemv(bits, bits, data.ptr, 8208, 8, stream); });
+    expect_invalid([&] { bf16_gemv(bits, bits, data.ptr, 16400, 8, stream); });
     expect_invalid([&] { bf16_gemv(bits, bits, data.ptr, 16, 9, stream); });
     expect_invalid([&] { dequant_s2(codes, src.ptr, data.ptr, INT64_MAX); });
     expect_invalid([&] { embedding_gather(codes, src.ptr, nullptr, 80, 2, -1, 64, data.ptr, stream); });
@@ -1040,7 +1320,8 @@ int main(int argc, char** argv) {
     const std::string group = argc == 2 ? argv[1] : "all";
     if (argc > 2 || (group != "all" && group != "fp32" && group != "rows" && group != "projection" &&
                      group != "gdn" && group != "quant" && group != "gemv" && group != "attention" && group != "router" &&
-                     group != "indexer" && group != "topk" && group != "kv" && group != "shared"))
+                     group != "indexer" && group != "topk" && group != "kv" && group != "shared" && group != "gr" &&
+                     group != "scaled" && group != "greedy" && group != "hits"))
         return 2;
     void* stream = nullptr;
     int result = 0;
@@ -1051,8 +1332,15 @@ int main(int argc, char** argv) {
         check(aclrtCreateStream(&stream), "create stream");
 #endif
         if (group == "all" || group == "fp32") test_fp32(stream);
+        if (group == "all" || group == "gr") {
+            test_gr(80, 3, 32, stream);
+            test_gr(2560, 4, 320, stream);
+        }
         if (group == "all" || group == "rows") test_rows(stream);
         if (group == "all" || group == "quant") test_quant(stream);
+        if (group == "all" || group == "scaled") for (int n : {32, 640, 2560}) test_scaled(n, stream);
+        if (group == "all" || group == "greedy") test_greedy(stream);
+        if (group == "all" || group == "hits") test_hits(stream);
         if (group == "all" || group == "gemv") test_gemv(stream);
         if (group == "all" || group == "shared") {
             test_swilu(false, stream);

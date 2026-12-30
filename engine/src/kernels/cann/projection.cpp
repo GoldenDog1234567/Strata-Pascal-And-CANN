@@ -84,38 +84,43 @@ extern "C" __global__ __aicore__ void strata_bf16_gemv(GM_ADDR data, GM_ADDR wei
     TQue<TPosition::VECIN, 1> input;
     TQue<TPosition::VECOUT, 1> output;
     TBuf<TPosition::VECCALC> mask_buf, scratch;
-    pipe.InitBuffer(input, 1, width * sizeof(uint16_t));
+    const uint32_t chunk = width < max_width ? width : max_width;
+    pipe.InitBuffer(input, 1, chunk * sizeof(uint16_t));
     pipe.InitBuffer(output, 1, 32);
-    pipe.InitBuffer(mask_buf, width * sizeof(uint16_t));
-    pipe.InitBuffer(scratch, (3 * width + 8) * sizeof(float));
+    pipe.InitBuffer(mask_buf, chunk * sizeof(uint16_t));
+    pipe.InitBuffer(scratch, (width + 2 * chunk + 24) * sizeof(float));
     auto x = buffer<uint16_t>(data, width);
     auto w = buffer<uint16_t>(weights, rows * width);
     auto y = buffer(dst, rows);
     auto w2 = buffer<uint16_t>(weights2, rows2 * width);
     auto y2 = buffer(dst2, rows2);
     auto mask = mask_buf.Get<uint16_t>();
-    Duplicate(mask.ReinterpretCast<int32_t>(), -65536, width / 2);
+    Duplicate(mask.ReinterpretCast<int32_t>(), -65536, chunk / 2);
     auto activation = scratch.Get<float>();
     auto row = activation[width];
-    auto work = row[width];
-    auto sum = work[width];
-    expand(input, x, mask, activation, width);
-    // Each core owns whole output blocks; no scalar stores to shared cache lines.
+    auto work = row[chunk];
+    auto sum = work[chunk];
+    auto out = sum[16];
+    expand(input, x, mask, activation, chunk);
+    if (width > chunk) expand(input, x[chunk], mask, activation[chunk], width - chunk);
+    // Each matrix ends on a whole block, except a short final Inject
+    // matrix. Its only writer uses scalar stores and flushes the cache line.
     for (uint32_t r = GetBlockIdx() * 8; r < rows + rows2; r += GetBlockNum() * 8) {
-        auto out = output.AllocTensor<float>();
-        for (uint32_t i = 0; i < 8; ++i) {
-            if (r < rows) expand(input, w[(r + i) * width], mask, row, width);
-            else expand(input, w2[(r - rows + i) * width], mask, row, width);
-            Mul(row, row, activation, width);
-            ReduceSum(sum, row, work, width);
+        const uint32_t count = rows + rows2 - r < 8 ? rows + rows2 - r : 8;
+        for (uint32_t i = 0; i < count; ++i) {
+            for (uint32_t j = 0; j < width; j += chunk) {
+                const uint32_t n = width - j < chunk ? width - j : chunk;
+                if (r < rows) expand(input, w[(r + i) * width + j], mask, row, n);
+                else expand(input, w2[(r - rows + i) * width + j], mask, row, n);
+                Mul(row, row, activation[j], n);
+                ReduceSum(sum[j ? 8 : 0], row, work, n);
+                if (j) Add(sum, sum, sum[8], 1);
+            }
             fence<HardEvent::V_S>();
             out.SetValue(i, sum.GetValue(0));
             fence<HardEvent::S_V>();
         }
-        output.EnQue(out);
-        auto result = output.DeQue<float>();
-        if (r < rows) DataCopy(y[r], result, 8);
-        else DataCopy(y2[r - rows], result, 8);
-        output.FreeTensor(result);
+        if (r < rows) store_row(output, y[r], out, count);
+        else store_row(output, y2[r - rows], out, count);
     }
 }

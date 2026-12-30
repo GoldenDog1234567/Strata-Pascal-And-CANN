@@ -159,6 +159,46 @@ __aicore__ inline uint32_t score_key(uint32_t bits) {
     return bits >> 31 ? ~bits : bits | 0x80000000u;
 }
 
+// One core owns the output cache line. Scan contiguous tiles in vocabulary
+// order so ties keep the lower token ID, including ties across tiles.
+extern "C" __global__ __aicore__ void strata_greedy(GM_ADDR logits, GM_ADDR dst, uint32_t rows, uint32_t vocab) {
+    TPipe pipe;
+    TQue<TPosition::VECIN, 1> input;
+    TBuf<TPosition::VECCALC> scratch;
+    pipe.InitBuffer(input, 1, tile * sizeof(float));
+    pipe.InitBuffer(scratch, (tile + 8) * sizeof(float));
+    auto values = buffer(logits, rows * vocab);
+    auto result = buffer<int32_t>(dst, rows);
+    auto work = scratch.Get<float>();
+    auto peak = work[tile];
+    for (uint32_t r = 0; r < rows; ++r) {
+        uint32_t best = 0, index = 0;
+        for (uint32_t j = 0; j < vocab;) {
+            const uint32_t n = vocab - j < tile ? vocab - j : tile;
+            const uint32_t aligned = n / 8 * 8;
+            if (aligned) {
+                auto src = input.AllocTensor<float>();
+                DataCopy(src, values[r * vocab + j], aligned);
+                input.EnQue(src);
+                auto in = input.DeQue<float>();
+                ReduceMax(peak, in, work, aligned, true);
+                input.FreeTensor(in);
+                fence<HardEvent::V_S>();
+                const uint32_t key = score_key(peak.ReinterpretCast<uint32_t>().GetValue(0));
+                if (key > best) { best = key; index = j + peak.ReinterpretCast<uint32_t>().GetValue(1); }
+                fence<HardEvent::S_V>();
+            }
+            for (uint32_t i = aligned; i < n; ++i) {
+                const uint32_t key = score_key(buffer<uint32_t>(logits, rows * vocab).GetValue(r * vocab + j + i));
+                if (key > best) { best = key; index = j + i; }
+            }
+            j += n;
+        }
+        result.SetValue(r, index);
+    }
+    DataCacheCleanAndInvalid<int32_t, CacheLine::ENTIRE_DATA_CACHE>(result);
+}
+
 // Four radix histograms find the threshold and how many ties fit. A single
 // ascending pass compacts the selected IDs in place, preserving index order.
 extern "C" __global__ __aicore__ void strata_topk(GM_ADDR scores, GM_ADDR step, GM_ADDR dst,

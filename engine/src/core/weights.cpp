@@ -8,7 +8,11 @@
 #include "strata/platform/memory.hpp"
 
 #include <cinttypes>
+#if defined(STRATA_USE_CANN)
+#include "cann/runtime.hpp"
+#else
 #include <cuda_runtime.h>
+#endif
 
 #include <chrono>
 #include <algorithm>
@@ -246,6 +250,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // so it is refused rather than parsed as far as the known ones go - the same rule native_experts.txt uses.
     int version = 3;
     std::vector<IndexRow> rows;
+#if defined(STRATA_USE_CANN)
+    int declared_rows = 0;
+#endif
     char line[1024];
     while (std::fgets(line, sizeof line, idx)) {
         if (line[0] == '#') {
@@ -260,7 +267,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
                 version = v;
             }
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) { pool = p; align = a; }
+            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &t) == 3) {
+                pool = p;
+                align = a;
+#if defined(STRATA_USE_CANN)
+                declared_rows = t;
+#endif
+            }
             continue;
         }
         IndexRow r;
@@ -320,6 +333,47 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         err = "arena is " + std::to_string(arena_bytes) + " B but the index needs " + std::to_string(pool);
         return false;
     }
+#if defined(STRATA_USE_CANN)
+    // Only the standard, planar pack is consumed by the 310P decoder. Validate
+    // all byte ranges before writing to the caller's device allocation.
+    if (skip || !arena_base || align < 4 || (align & (align - 1)) || declared_rows <= 0 ||
+        size_t(declared_rows) != rows.size()) {
+        err = "CANN: expected a full, aligned weight table matching the index header";
+        return false;
+    }
+    uint64_t end = 0;
+    std::set<std::string> names;
+    for (const auto& r : rows) {
+        if (r.file < 0 || r.file > 1 || r.raw16 || r.ne2 ||
+            r.ne0 <= 0 || r.ne0 > INT32_MAX || r.ne1 < 0 || r.ne1 > INT32_MAX ||
+            r.src_off > UINT64_MAX - r.src_bytes || r.dst_off < end || r.dst_off > pool ||
+            r.dst_off % align || !r.dst_bytes || r.dst_bytes > pool - r.dst_off ||
+            r.codes_bytes > r.dst_bytes || r.scales_bytes > r.dst_bytes - r.codes_bytes ||
+            r.offset_bytes > r.dst_bytes - r.codes_bytes - r.scales_bytes ||
+            r.codebook < 0 || r.codebook > 1 || r.has_offset < 0 || r.has_offset > 1 ||
+            r.scales_fp16 < 0 || r.scales_fp16 > 1 || r.act_kind < 0 || r.act_kind > 1 ||
+            !names.insert(r.name).second) {
+            err = "invalid or unsupported CANN index entry: " + r.name;
+            return false;
+        }
+        const uint64_t elements = uint64_t(r.ne0) * std::max<int64_t>(1, r.ne1);
+        if (r.codes_bytes) {
+            if (r.kind != WeightKind::Verbatim || !r.code_bits || !r.scales_bytes || r.scales_bytes % 4 ||
+                r.offset_bytes != (r.has_offset ? r.scales_bytes : 0) ||
+                r.codes_bytes + r.scales_bytes + r.offset_bytes != r.dst_bytes ||
+                r.src_bytes != r.dst_bytes - (r.scales_fp16 ? r.scales_bytes / 2 : 0)) {
+                err = "CANN: inconsistent quantized planes: " + r.name;
+                return false;
+            }
+        } else if ((r.kind != WeightKind::F32 && r.kind != WeightKind::Bf16InF32) ||
+                   r.src_bytes != elements * 4 || r.dst_bytes != elements * (r.kind == WeightKind::F32 ? 4 : 2) ||
+                   r.code_bits || r.scales_bytes || r.offset_bytes || r.scales_fp16 || r.has_offset || r.codebook) {
+            err = "CANN: expected F32 or promoted BF16: " + r.name;
+            return false;
+        }
+        end = r.dst_off + r.dst_bytes;
+    }
+#endif
 
     // Two pinned staging buffers, both reused.  Pinned because a 5 GB pageable upload spends its time in the
     // driver copying through a bounce buffer, and bounded by CHUNK rather than by the largest tensor.
@@ -334,6 +388,11 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     // STAGE_OUT IS TWICE STAGE_IN because a conversion can now GROW: widening an fp16 scale plane to f32
     // doubles it.  Sized at CHUNK it would have written 8 MiB past the end of a pinned allocation for every
     // one of the 90 widened tensors - a heap corruption that would have been blamed on whatever ran next.
+#if defined(STRATA_USE_CANN)
+    cann::Allocation in(CHUNK, true), out(CHUNK * 2, true);
+    void* stage_in = in.data();
+    void* stage_out = out.data();
+#else
     void* stage_in = nullptr;
     void* stage_out = nullptr;
     if (cudaHostAlloc(&stage_in, CHUNK, cudaHostAllocDefault) != cudaSuccess ||
@@ -343,6 +402,9 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         if (stage_out) cudaFreeHost(stage_out);
         return false;
     }
+    const auto free_host = [](void* p) { cudaFreeHost(p); };
+    std::unique_ptr<void, decltype(free_host)> in(stage_in, free_host), out(stage_out, free_host);
+#endif
 
     uint8_t* dst_base = (uint8_t*) arena_base;
     std::unique_ptr<strata::PackFile> cur;
@@ -385,16 +447,15 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
         if (r.code_bits != 0 && r.dst_bytes == 0) {
             // plan v0.3 P6: a native pack's row that carries a shape only - the GGUF form must serve it
             err = r.name + ": this pack holds the tensor only in its GGUF form (run with --native SHARD1)";
-            cudaFreeHost(stage_in); cudaFreeHost(stage_out);
             return false;
         }
         if (r.file != cur_file) {
             const char* fn = file_name(r.file);
             const std::string p = pack_dir + "/" + (fn ? fn : "?");
             cur = strata::PackFile::open(p, err);
-            if (!cur) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+            if (!cur) return false;
             cur_file = r.file;
-#if !defined(_WIN32)
+#if !defined(_WIN32) && !defined(STRATA_USE_CANN)
             // ask for this file's remaining rows up front so their reads overlap
             for (size_t j = row_i; cur->plain() && j < rows.size(); ++j)
                 if (rows[j].file == r.file && !skipped[j])
@@ -462,14 +523,13 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             err = buf;
             bad = true;
         }
-        if (bad) { cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+        if (bad) return false;
 
         for (int si = 0; si < n_segs; ++si) {
             const Seg& s = segs[si];
             const bool widening = (s.conv == Conv::WidenF16);
             if (widening && (s.src_bytes & 1ull)) {
                 err = r.name + ": an fp16 plane with an odd source byte count";
-                cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                 return false;
             }
             uint64_t done = 0;
@@ -478,11 +538,10 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 // WIDENING NEVER SPLITS AN ELEMENT.  CHUNK is even, so a full chunk cannot, but the tail of a
                 // plane whose length is odd would - and half an fp16 is a plausible-looking scale.
                 if (widening && (n & 1ull)) {
-                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; cudaFreeHost(stage_in); cudaFreeHost(stage_out); return false; }
+                    if (n == 1) { err = r.name + ": an fp16 plane ending on a half element"; return false; }
                     n -= 1;
                 }
                 if (!read_at(*cur, r.src_off + s.src_off + done, stage_in, (size_t) n, err, r.name.c_str())) {
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
                 }
                 const uint8_t* src = (const uint8_t*) stage_in;
@@ -543,12 +602,15 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
                 }
 
                 const double u0 = now_ms();
+#if defined(STRATA_USE_CANN)
+                cann::upload(dst_base + r.dst_off + out_at, host_src, out_bytes);
+#else
                 if (cudaMemcpy(dst_base + r.dst_off + out_at, host_src, out_bytes, cudaMemcpyHostToDevice) !=
                     cudaSuccess) {
                     err = "cudaMemcpy failed for " + r.name;
-                    cudaFreeHost(stage_in); cudaFreeHost(stage_out);
                     return false;
                 }
+#endif
                 upload_ms += now_ms() - u0;
                 done += n;
             }
@@ -583,13 +645,12 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
             report_.bytes_saved += r.src_bytes - r.dst_bytes;
         }
     }
-    cudaFreeHost(stage_in);
-    cudaFreeHost(stage_out);
-
     report_.arena_bytes = pool;
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
+#if !defined(STRATA_USE_CANN)
     if (cudaDeviceSynchronize() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+#endif
     return true;
 }
 
@@ -607,6 +668,10 @@ void WeightTable::hc_q8_names(int64_t n_layers, std::set<std::string>& out) {
 
 bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::string& err) {
     bytes = 0;
+#if defined(STRATA_USE_CANN)
+    err = "CANN: GR requires BF16 weights";
+    return false;
+#else
     std::vector<WeightRef*> todo;
     for (auto& [name, w] : table_) {
         const bool hc = name.find(".hc_attn_down.") != std::string::npos || name.find(".hc_attn_up.") != std::string::npos ||
@@ -675,6 +740,7 @@ bool WeightTable::load_hc_q8(const std::string& pack_dir, uint64_t& bytes, std::
     }
     bytes = total;
     return true;
+#endif
 }
 
 }  // namespace strata::core
