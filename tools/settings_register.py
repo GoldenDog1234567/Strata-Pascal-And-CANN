@@ -361,6 +361,12 @@ def scan_engine():
                 if name in ("STRATA_GREEN_PREFILL_SMS", "STRATA_GREEN_PREFILL_MIN_TOKENS"):
                     backend, kind, dstate = "cuda", "int", None
                     dflt = "0" if name == "STRATA_GREEN_PREFILL_SMS" else "512"
+                # The CUDA headers parse these without atoi: pascal_dp4a_mode accepts
+                # 0/1/2, while dense_dp4a::parse_env leaves the default to the card.
+                elif name == "STRATA_PASCAL_DP4A":
+                    backend, kind, dstate, dflt = "cuda", "int", None, "1"
+                elif name == "STRATA_PREFILL_DENSE_DP4A":
+                    backend, kind, dstate, dflt = "cuda", "flag", None, None
                 reads[name].append({
                     "file": rel, "line": i + 1,
                     "backend": backend,

@@ -221,9 +221,12 @@ struct Grouped {
             const auto d = random_rows(dt, H, FF, rng);
             b.insert(b.end(), d.begin(), d.end());
             if (b.size() != L.bytes) { std::fprintf(stderr, "blob size %zu != %zu\n", b.size(), L.bytes); std::exit(2); }
-            uint8_t* db = dalloc<uint8_t>(b.size());
-            ck(cudaMemcpy(db, b.data(), b.size(), cudaMemcpyHostToDevice), "blob");
+            // IQ2_XXS has 66-byte blocks. Exercise both possible half-word alignments of a raw expert.
+            const size_t shift = gu == 16 && dt == 16 && H == 2048 && FF == 512 && (g & 1) ? 2 : 0;
+            uint8_t* db = dalloc<uint8_t>(b.size() + shift);
             blobs.push_back(db);
+            db += shift;
+            ck(cudaMemcpy(db, b.data(), b.size(), cudaMemcpyHostToDevice), "blob");
             ptr.push_back((unsigned long long) db);
         }
         dptr = dalloc<unsigned long long>(cap_groups);
@@ -257,9 +260,15 @@ struct Grouped {
         k::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, cap_groups, cap_ent, dxq, dscr, dout, s);
         k::iq_set_old_kernels(false);
     }
-    std::vector<float> result(bool old, cudaStream_t s) {
+    uint8_t* hidden_q8_1() const {
+        // native_expert_grouped places three 256-byte aligned float arrays before the quantized rows.
+        const size_t span = ((size_t) cap_ent * L.n_ff * sizeof(float) + 255) & ~(size_t) 255;
+        return dscr + 3 * span;
+    }
+    std::vector<float> result(bool old, cudaStream_t s, const float* down_input = nullptr) {
         ck(cudaMemset(dout, 0xFF, out_floats * 4), "memset");      // NaN rows: must stay NaN where nothing writes
         ck(cudaMemset(dscr, 0, k::native_expert_scratch_bytes(cap_ent, L.n_ff)), "memset");
+        if (down_input) k::quantize_q8_1_rows(down_input, n_ent, L.n_ff, hidden_q8_1(), s);
         run(old, s);
         ck(cudaStreamSynchronize(s), "sync");
         std::vector<float> o(out_floats);
@@ -304,12 +313,24 @@ void check_grouped(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::m
 
 void check_grouped_mode8(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, std::mt19937& rng) {
     Grouped G(gu, dt, H, FF, {1, 3, 4, 5, 0, 8, 2, 11, 1}, 8, rng);
+    // Compare all bytes of the active Qwen4 q8_1 rows, including changes invisible in the down output.
+    // Q2_K recomputes the two half-block sums from the quantized bytes, not the stored block sum.
+    auto hidden = [&]() {
+        std::vector<uint8_t> q;
+        if (gu == 16 && (dt == 10 || dt == 16) && H == 2048 && FF == 512) {
+            q.resize((size_t) G.n_ent * (FF / 32) * 36);
+            ck(cudaMemcpy(q.data(), G.hidden_q8_1(), q.size(), cudaMemcpyDeviceToHost), "hidden q8_1");
+        }
+        return q;
+    };
     const int saved_ed = k::native_expert_expdec();
     k::native_expert_set_expdec(0);
     k::native_expert_set_mode(0, 0);
     const auto a = G.result(true, s);
+    const auto qa = hidden();
     k::native_expert_set_mode(8, 0);
     const auto b = G.result(false, s);
+    const auto qb = hidden();
     k::native_expert_set_mode(-1, 0);
     k::native_expert_set_expdec(saved_ed);
     size_t diff = 0;
@@ -318,14 +339,69 @@ void check_grouped_mode8(int gu, int dt, int64_t H, int64_t FF, cudaStream_t s, 
         diff += std::memcmp(&a[i], &b[i], 4) != 0;
         if (i < (size_t) G.n_ent * H) finite = finite && std::isfinite(b[i]);
     }
-    const bool ok = diff == 0 && finite;
+    for (size_t b = 0; b < qb.size(); b += 36) {   // the two fp16 fields (scale and sum) must both be finite
+        if ((qb[b + 1] & 0x7c) == 0x7c || (qb[b + 3] & 0x7c) == 0x7c) {
+            std::printf("  non-finite hidden q8_1 scale or sum at block %zu\n", b / 36);
+            finite = false;
+            break;
+        }
+    }
+    const bool ok = diff == 0 && finite && qa == qb;
     std::printf("%-8s/%-7s %5lld x %4lld  mode 8 LDS down vs mode 0, %d groups, %d entries: %s\n", name_of(gu),
                 name_of(dt), (long long) H, (long long) FF, G.n_groups, G.n_ent,
                 ok ? "bitwise equal" : "FAIL");
     if (!ok) {
+        if (qa != qb) {
+            const auto first = std::mismatch(qa.begin(), qa.end(), qb.begin()).first;
+            std::printf("  first differing hidden q8_1 byte: %zu\n", (size_t) (first - qa.begin()));
+        }
         std::printf("  %zu of %zu floats differ%s\n", diff, a.size(), finite ? "" : ", non-finite outputs");
         ++g_fail;
     }
+}
+
+// Feed down directly so the two halves of each Q2_K correction see different sums, including
+// +/-16*127. Also cover zero blocks, exact rounding ties and sparse output destinations.
+void check_qwen4_down(int dt, bool wide, cudaStream_t s, std::mt19937& rng) {
+    constexpr int H = 2048, FF = 512;
+    Grouped G(16, dt, H, FF, {wide ? 3 : 1, 0, wide ? 5 : 3, 1}, 8, rng);  // capacities 12 and 8
+    std::vector<float> h((size_t) G.n_ent * FF);
+    std::vector<int32_t> dst(G.n_ent);
+    std::vector<bool> written(G.cap_ent);
+    for (int e = 0; e < G.n_ent; ++e) {
+        dst[e] = G.cap_ent - 2 - e - (e >= 2);
+        written[dst[e]] = true;
+        for (int i = 0; i < FF; ++i) {
+            const float sign = (i & 16) ? -1.f : 1.f;
+            const int pattern = (i / 32 + e) % 4;
+            h[(size_t) e * FF + i] = pattern == 0 ? 0.f : pattern == 1 ? 127.f * sign :
+                                     pattern == 2 ? -127.f * sign : sign * ((i & 15) ? 0.5f : 127.f);
+        }
+    }
+    float* dh = dalloc<float>(h.size());
+    ck(cudaMemcpy(dh, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice), "down input");
+    ck(cudaMemcpy(G.ddst, dst.data(), dst.size() * sizeof(int32_t), cudaMemcpyHostToDevice), "sparse dst");
+    ck(cudaMemcpy(G.dptr + 3, G.dptr, sizeof(*G.dptr), cudaMemcpyDeviceToDevice), "repeat expert");
+    const int saved_ed = k::native_expert_expdec();
+    k::native_expert_set_expdec(0);
+    k::native_expert_set_mode(0, 2);
+    const auto a = G.result(true, s, dh);
+    k::native_expert_set_mode(8, 2);
+    const auto b = G.result(false, s, dh);
+    ck(cudaMemset(G.dn, 0, sizeof(*G.dn)), "no groups");
+    const auto empty = G.result(false, s, dh);
+    k::native_expert_set_mode(-1, 0);
+    k::native_expert_set_expdec(saved_ed);
+    cudaFree(dh);
+    const uint32_t untouched = 0xffffffffu;
+    bool ok = std::memcmp(a.data(), b.data(), b.size() * sizeof(float)) == 0;
+    for (size_t i = 0; i < b.size(); ++i) {
+        ok = ok && (written[i / H] ? std::isfinite(b[i]) : std::memcmp(&b[i], &untouched, 4) == 0);
+        ok = ok && std::memcmp(&empty[i], &untouched, 4) == 0;
+    }
+    std::printf("%-8s down: %d slots, sparse scatter and empty launch: %s\n", name_of(dt), G.cap_ent,
+                ok ? "bitwise equal" : "FAIL");
+    if (!ok) ++g_fail;
 }
 
 // ------------------------------------------------------------------------------------------------ --bench
@@ -503,10 +579,16 @@ int main(int argc, char** argv) {
     for (int gu : {19, 29, 16, 17, 22, 18, 21})
         for (int dt : {16, 17, 22, 18, 21}) check_grouped(gu, dt, 2048, 512, s, rng);
     // the same shapes through mode 8's fused gate/up and LDS down kernels (their 16-lane / 8-lane IQ rows where
-    // STRATA_IQ_SUB64 is on: compute capability 8.6 by default, =1 elsewhere), IQ3_XXS / IQ3_S with their staged codebooks
+    // STRATA_IQ_SUB64=1), IQ3_XXS / IQ3_S with their staged codebooks
     for (int gu : {19, 29, 18, 21})
         for (int dt : {16, 18, 21}) check_grouped_mode8(gu, dt, 2048, 512, s, rng);
     for (int t : {16, 17, 18, 19, 21, 22, 29}) check_mmvq(t, 2048, 67, s, rng);
+    // Qwen4 IQ2_XXS: the down format switches at the layer 4 -> 5 boundary.
+    check_grouped(16, 10, 2048, 512, s, rng);
+    check_grouped_mode8(16, 10, 2048, 512, s, rng);
+    check_grouped_mode8(16, 16, 2048, 512, s, rng);
+    for (bool wide : {false, true})
+        for (int dt : {10, 16}) check_qwen4_down(dt, wide, s, rng);
     if (do_bench) bench(s, rng);
     std::printf("iq_multi_parity: %d failures\n", g_fail);
     cudaStreamDestroy(s);

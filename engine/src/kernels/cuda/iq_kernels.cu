@@ -27,6 +27,7 @@
 #include "strata/core/kqp_parallel.hpp"
 #include "strata/program/batch_window_planner.hpp"
 #include "strata/core/dispatch_stats.hpp"
+#include "strata/core/per_device_flag.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/i8_expert_rule.hpp"
 #include "strata/kernels/i8_q2k.hpp"
@@ -2202,12 +2203,11 @@ __device__ __forceinline__ void row_dot_40_sub8(const uint8_t* row, const block_
 // +0) then i + 8, then 4, 2, 1 - so lane t here takes k = t (+ k = t + 16 for t < 4, else + 0) and k = t + 8 (+ 0).
 // NITEMS = 16 (n_ff 512: NVFP4, and the IQ down rows of iq_sub64_on) drops the k = t + 16 term; STAGE_GRID reads the
 // codebook from s_grid (stage_iq_grid's layout), as row_dot_80_sub16.
-template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20, bool STAGE_GRID = false>
+template<int TY, int NC, bool EXACT_N = false, int NITEMS = 20, bool STAGE_GRID = false, class S = Split<TY>>
 __device__ __forceinline__ void row_dot_20_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n,
                                                 int t, float (&s)[NC], const short2* __restrict__ q2u = nullptr,
                                                 const uint32_t* __restrict__ s_grid = nullptr) {
     using F = Fmt<TY>;
-    using S = Split<TY>;
     auto app = [&](const typename S::W& w, int c, int kbx, int iqs) -> float {
         if constexpr (TY == 10) {
             if (q2u != nullptr)
@@ -2405,13 +2405,12 @@ __device__ __forceinline__ void row_dot2_80_sub16(const uint8_t* ra, const uint8
 
 // 16-lane sub-warp dual-row for exact multiples of 32 items (q4_lite n_embd=2048: KITEMS=64 for IQ*/Q2_K/Q3_K/Q2_0/NVFP4,
 // KITEMS=128 for Q4_K/Q5_K). Bitwise identical addition tree to warp_sum (`k = lane; k < KITEMS; k += 32`).
-template<int TY, int NC, int KITEMS, bool EXACT_N = false, bool STAGE_GRID = false>
+template<int TY, int NC, int KITEMS, bool EXACT_N = false, bool STAGE_GRID = false, class S = Split<TY>>
 __device__ __forceinline__ void row_dot2_sub16(const uint8_t* ra, const uint8_t* rb, const block_q8_1* x, const int (&off)[NC],
                                                int n, int t, float (&sa)[NC], float (&sb)[NC],
                                                const uint32_t* __restrict__ s_grid = nullptr,
                                                const short2* __restrict__ q2u = nullptr) {
     using F = Fmt<TY>;
-    using S = Split<TY>;
     auto app = [&](const typename S::W& w, int c, int kbx, int iqs) -> float {
         if constexpr (TY == 10) {
             if (q2u != nullptr)
@@ -7487,6 +7486,71 @@ template<int SG> struct DotG<40, SG> { __device__ static __forceinline__ float f
 constexpr int LDS_RB = 64;    // gate/up rows per block (4 R2 passes of 16)
 constexpr int LDS_NT = 4;     // entries whose activations sit in LDS at once
 
+// The raw Qwen4 layout. Keep the existing two-byte IQ loads and Q2_K alignment checks: the base
+// addresses come from a device-side list and IQ2_XXS blocks alternate alignment within each row.
+constexpr size_t kIq2GuRow = 8 * sizeof(block_iq2_xxs);
+constexpr size_t kIq2Up = 512 * kIq2GuRow;
+constexpr size_t kIq2Down = 2 * kIq2Up;
+constexpr size_t kIq2DRow = 2 * sizeof(block_iq2_xxs);
+constexpr size_t kQ2kDRow = 2 * sizeof(block_q2_K);
+
+#if defined(STRATA_EXPERIMENTAL_SM60) && !defined(__HIPCC__) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+#define STRATA_PASCAL_IQ2_BUILT 1
+static bool pascal_iq2_on(const NativeExpertLayout& L) {
+    static const bool enabled = env_on("STRATA_PASCAL_IQ2");
+    if (!enabled || g_old_kernels || g_no_sub16_gu || L.gu_type != 16 || (L.d_type != 16 && L.d_type != 10) ||
+        L.n_embd != 2048 || L.n_ff != 512 || L.had_block || L.gu_nib || L.tail_off ||
+        L.gu_row != kIq2GuRow || L.up_off != kIq2Up || L.down_off != kIq2Down ||
+        L.d_row != (L.d_type == 16 ? kIq2DRow : kQ2kDRow) || L.bytes != kIq2Down + 2048 * L.d_row) return false;
+    static strata::core::PerDeviceFlag<> supported;
+    int dev = 0;
+    return cudaGetDevice(&dev) == cudaSuccess && supported.get(dev, [](int d) {
+        int major = 0, minor = 0;
+        return cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess && major == 6 &&
+               cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess && (minor == 1 || minor == 2);
+    });
+}
+#else
+#define STRATA_PASCAL_IQ2_BUILT 0
+#endif
+
+// IQ2_XXS: turn the codebook and sign fields into eight PRMT selectors per word once per CTA.
+// Only the loader changes. Split<16>::apply keeps the signed DP4A, division and scale order.
+struct PascalIq2 : Split<16> {
+    static constexpr int words = 256 + 128;
+    __device__ static void stage(uint32_t* grid, unsigned tid) {
+        // The high nibbles of {8, 25, 43} are the magnitude indices {0, 1, 2}.
+        const uint2 v = ((const uint2*) iq2xxs_grid)[tid];
+        const uint32_t even = __byte_perm(v.x, v.y, 0x6420);
+        const uint32_t odd = __byte_perm(v.x, v.y, 0x7531);
+        grid[tid] = ((even >> 4) & 0x03030303u) | (odd & 0x30303030u);
+        if (tid < 128) {
+            // Add the parity sign and spread the eight bits to bit 2 of each selector.
+            unsigned s = tid | ((__popc(tid) & 1u) << 7);
+            s = (s | (s << 12)) & 0x000f000fu;
+            s = (s | (s << 6)) & 0x03030303u;
+            grid[256 + tid] = ((s & 0x01010101u) << 2) | ((s & 0x02020202u) << 5);
+        }
+    }
+    template<bool STAGE_GRID>
+    __device__ static W load(const void* row, int kbx, int iqs, const uint32_t* grid) {
+        static_assert(STAGE_GRID);
+        const auto* b = (const block_iq2_xxs*) row + kbx;
+        const uint32_t codes = get_int_b2(b->qs, iqs), aux = get_int_b2(b->qs, iqs + 1);
+        constexpr uint32_t pos = 0x002b1908u, neg = 0x00d5e7f8u;
+        W r;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const uint32_t sel = grid[(codes >> (8 * i)) & 255u] | grid[256 + ((aux >> (7 * i)) & 127u)];
+            r.g[2 * i] = __byte_perm(pos, neg, sel);
+            r.g[2 * i + 1] = __byte_perm(pos, neg, sel >> 16);
+        }
+        r.ls = (aux >> 27) | 1;
+        r.dw = __half2float(b->d);
+        return r;
+    }
+};
+
 template<int TG, int SG, bool TI = false>
 __global__ void __launch_bounds__(256) native_gu_lds_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                             const int32_t* __restrict__ grp_start,
@@ -7615,7 +7679,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
 #else
     constexpr int kGridN = (TD == 22) ? 2048 : (TD == 17 || TD == 21) ? 1024 : (TD == 16 || TD == 18) ? 512 : 1;
 #endif
-    __shared__ uint32_t sgrid[kGridN];
+    constexpr bool packed_iq2 = FIXED_IQ && TD == 16;
+    __shared__ uint32_t sgrid[packed_iq2 ? PascalIq2::words : kGridN];
     constexpr bool kDownQ2u = (TD == 10 && R97_SUB8);
     __shared__ short2 sh_q2u[kDownQ2u ? LNT * 16 : 1];
     extern __shared__ __align__(16) int sh_raw[];   // LDS_NT entries x hb blocks of q8_1 (16-byte aligned: NV16_SUB8's int4 copy)
@@ -7626,7 +7691,10 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
         if (grp_start[g0] >= grp_start[g0 + 1]) return;
     }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    if constexpr (TD == 16) {
+    if constexpr (packed_iq2) {
+        static_assert(NT == 256 && NV16_SUB8);
+        PascalIq2::stage(sgrid, tid);
+    } else if constexpr (TD == 16) {
         stage_iq2_split<256>(sgrid, iq2xxs_grid, tid, 256);
     } else if constexpr (TD == 17) {
         stage_iq2_split<512>(sgrid, iq2xs_grid, tid, 256);
@@ -7647,6 +7715,11 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
 #endif
     }
     constexpr int fixed_ff = 512;
+    if constexpr (FIXED_IQ && (TD == 16 || TD == 10)) {
+        L.down_off = kIq2Down;
+        L.d_row = TD == 16 ? kIq2DRow : kQ2kDRow;
+        L.n_embd = 2048;
+    }
     const int nb = FIXED_IQ ? fixed_ff / F::qk : (int) (L.n_ff / F::qk);
     const int hb = FIXED_IQ ? fixed_ff / 32 : (int) (L.n_ff / 32);
     const int n_items = nb * F::ipb;
@@ -7746,7 +7819,8 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                             int off[NTC];
 #pragma unroll
                             for (int j = 0; j < NTC; ++j) off[j] = j * hb;
-                            row_dot_20_sub8<TD, NTC, true, 16, kStageSplit>(w, sh, off, NTC, slane, s, nullptr, sgrid);
+                            using Dot = std::conditional_t<packed_iq2, PascalIq2, Split<TD>>;
+                            row_dot_20_sub8<TD, NTC, true, 16, kStageSplit, Dot>(w, sh, off, NTC, slane, s, nullptr, sgrid);
                             if (slane == 0) {
 #pragma unroll
                                 for (int j = 0; j < NTC; ++j)
@@ -8712,7 +8786,7 @@ __global__ void __launch_bounds__(256, 3) native_gu_iq3s_r97_kernel(
 // SKIP_HOT / NV64_SUB16: the NVIDIA paths of owner/gpu-rtxpro6000; SUB16_64: the STRATA_RDNA23 path of owner/gpu-rdna23
 // (only the rdna23_active() launch sets it). Never both in one instantiation. COPY16 (#10584, HIP with SUB16_64):
 // 16-byte activation and codebook copies (bitwise identical output).
-template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT, int MAX_CNT = 99999, bool NVFP4_FAST = false, bool COPY16 = false>
+template<int TG, int NT = 256, bool SKIP_HOT = false, bool NV64_SUB16 = false, bool SUB16_64 = false, int LNT = LDS_NT, int MAX_CNT = 99999, bool NVFP4_FAST = false, bool COPY16 = false, bool FIXED_IQ = false>
 __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long long* grp_ptr_,
                                                               const int32_t* grp_start_,
                                                               const int32_t* n_groups_,
@@ -8739,7 +8813,7 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
 #else
     constexpr int kGridN = kHasGrid ? (TG == 22 ? 2048 : (TG == 17 || TG == 21) ? 1024 : 512) : 1;
 #endif
-    __shared__ uint32_t sgrid[kGridN];
+    __shared__ uint32_t sgrid[FIXED_IQ ? PascalIq2::words : kGridN];
     __shared__ float res[LNT][64];
     constexpr bool kGuQ2u = (TG == 10 && SUB16_64);
     __shared__ short2 sx_q2u[kGuQ2u ? LNT * 64 : 1];
@@ -8753,7 +8827,10 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
         const int g0 = (int) blockIdx.y;
         if (grp_start[g0] >= grp_start[g0 + 1]) return;
     }
-    if constexpr (COPY16 && (TG == 17 || TG == 22)) {
+    if constexpr (FIXED_IQ) {
+        static_assert(TG == 16 && NT == 256 && NV64_SUB16);
+        PascalIq2::stage(sgrid, tid);
+    } else if constexpr (COPY16 && (TG == 17 || TG == 22)) {
         stage_iq2_split16<(TG == 17 ? 512 : 1024)>(sgrid, TG == 17 ? iq2xs_grid : iq2s_grid, tid, NT);
     } else if constexpr (COPY16 && TG == 21 && STRATA_IQ_W32) {
         if ((((uintptr_t) sgrid | (uintptr_t) iq3s_grid) & 15u) == 0) {
@@ -8780,6 +8857,12 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
             sgrid[768 + tid] = (uint32_t) nib_mask((uint32_t) tid >> 4);
         }
 #endif
+    }
+    if constexpr (FIXED_IQ) {
+        L.n_embd = 2048;
+        L.n_ff = 512;
+        L.gu_row = kIq2GuRow;
+        L.up_off = kIq2Up;
     }
     const int nb = (int) (L.n_embd / F::qk), xb = (int) (L.n_embd / 32), hb = (int) (L.n_ff / 32);
     const int r0 = blockIdx.x * 32;
@@ -8874,7 +8957,9 @@ __global__ void __launch_bounds__(NT) native_gu_fused_kernel(const unsigned long
 #pragma unroll
                         for (int j = 0; j < NTC; ++j) off[j] = j * xb;
                         float s0[NTC], s1[NTC];
-                        if constexpr (NV64_SUB16 && TG == 40) {
+                        if constexpr (FIXED_IQ) {
+                            row_dot2_sub16<TG, NTC, 64, true, true, PascalIq2>(w0, w1, sx, off, NTC, t16, s0, s1, sgrid);
+                        } else if constexpr (NV64_SUB16 && TG == 40) {
                             row_dot2_80_sub16<TG, NTC, true, kLoadFast, 64>(w0, w1, sx, off, NTC, t16, s0, s1,
                                                                             (const uint32_t*) sgrid);
                         } else if (kitems == 80) {
@@ -11466,6 +11551,16 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
                            L.gu_type == 40) &&
                           L.n_ff % 32 == 0);
+#if STRATA_PASCAL_IQ2_BUILT
+    const bool pascal_iq2 = fused_gu && !v1 && !w64_tc_gu_done && pascal_iq2_on(L);
+    if (pascal_iq2) {
+        static std::atomic<bool> reported[3] = {};
+        const int path = L.d_type == 16 ? 0 : cap_entries <= 8 ? 1 : 2;
+        if (!reported[path].load(std::memory_order_relaxed) && !reported[path].exchange(true, std::memory_order_relaxed))
+            std::fprintf(stderr, "strata: Pascal IQ2_XXS 2048x512 mode 8: 16-lane gate/up, %d-lane %s down\n",
+                         path == 1 ? 16 : 8, path == 0 ? "IQ2_XXS" : "Q2_K");
+    }
+#endif
     if (fused_gu && g_exp_phase != 2 && !w64_tc_gu_done) {
         const dim3 gl((unsigned) (L.n_ff / 32), (unsigned) cap_groups);
         const size_t sh = (size_t) LDS_NT * (size_t) (L.n_embd / 32) * sizeof(block_q8_1);
@@ -11665,7 +11760,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #ifdef STRATA_Q6K_EXPERTS
             case 14: STRATA_GU_FUSED_PDL(14); break;
 #endif
-            case 16: STRATA_GU_FUSED_IQ(16); break;
+            case 16:
+#if STRATA_PASCAL_IQ2_BUILT
+                if (pascal_iq2) {
+                    launch_pdl(native_gu_fused_kernel<16, 256, false, true, false, LDS_NT, 99999, false, false, true>,
+                               gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_tok, X, L, hq, (const int32_t*) nullptr);
+                    break;
+                }
+#endif
+                STRATA_GU_FUSED_IQ(16); break;
             case 17: STRATA_GU_FUSED_IQ(17); break;
             case 18: STRATA_GU_FUSED_IQ(18); break;
             case 19: STRATA_GU_FUSED_IQ(19); break;
@@ -11951,14 +12054,36 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
         switch (L.d_type) {
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
-            case 10: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
+            case 10:
+#if STRATA_PASCAL_IQ2_BUILT
+                if (pascal_iq2) {
+                    // A one-token window has at most eight entries. Keep 16 lanes there; wider windows
+                    // can amortize staging Q2_K's two activation sums over the 8-lane row pairs.
+                    if (cap_entries <= 8)
+                        launch_pdl(native_down_lds_kernel<10, 256, false, false, false, LDS_NT, false, 99999, true>,
+                                   gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                    else
+                        launch_pdl(native_down_lds_kernel<10, 256, false, false, false, LDS_NT, true, 99999, true>,
+                                   gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                    break;
+                }
+#endif
+                if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(10); else STRATA_DOWN_LDS_PDL(10); break;
             case 11: if (kqp_sub8) STRATA_DOWN_LDS_PDL_S8(11); else STRATA_DOWN_LDS_PDL(11); break;
             case 12: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(12); else STRATA_DOWN_LDS_PDL(12); break;
             case 13: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(13); else STRATA_DOWN_LDS_PDL(13); break;
 #ifdef STRATA_Q6K_EXPERTS
             case 14: if (halo_sub512) STRATA_DOWN_LDS_PDL_H(14); else STRATA_DOWN_LDS_PDL(14); break;
 #endif
-            case 16: STRATA_DOWN_LDS_IQ(16); break;
+            case 16:
+#if STRATA_PASCAL_IQ2_BUILT
+                if (pascal_iq2) {
+                    launch_pdl(native_down_lds_kernel<16, 256, false, true, false, LDS_NT, false, 99999, true>,
+                               gl, dim3(256), sh, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, (const int32_t*) nullptr);
+                    break;
+                }
+#endif
+                STRATA_DOWN_LDS_IQ(16); break;
             case 17: STRATA_DOWN_LDS_IQ(17); break;
             case 18: STRATA_DOWN_LDS_IQ(18); break;
             case 20: STRATA_DOWN_LDS_PDL(20); break;

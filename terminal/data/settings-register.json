@@ -66439,7 +66439,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/iq_kernels.cu",
-     "line": 4598,
+     "line": 4597,
      "backend": "cuda-hip",
      "fn": "env_on"
     },
@@ -66458,7 +66458,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:159"
+   ],
    "first_commit": "4058aa782b",
    "first_date": "2026-11-17",
    "since": "v0.2.16",
@@ -66466,7 +66468,7 @@
    "last_date": "2026-12-21",
    "status": "research",
    "owner": "kernels/cuda",
-   "note": "[auto] off unless set, not documented for users",
+   "note": "Disables the sub-warp gate/up paths, including the opt-in Pascal IQ2_XXS specialization.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -68340,19 +68342,19 @@
   {
    "name": "STRATA_PASCAL_DP4A",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/kernels/cuda/strata_pascal_dp4a.cuh",
      "line": 111,
-     "backend": "cuda-hip",
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],
-   "parse": "flag",
-   "default_state": "on",
-   "code_default": null,
+   "parse": "int",
+   "default_state": null,
+   "code_default": "1",
    "engine_sets": [],
    "engine_defaults": [
     {
@@ -68383,6 +68385,37 @@
    "status": "default",
    "owner": "cuda",
    "note": "Pascal Q4_K decode, 1-4 columns: 1 (default) uses the four-row kernel, 2 enables aligned fixed-width kernels on sm_61/62 for K=512/2048/4096, 0 uses regular dispatch. DP4A is emulated on sm_60.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PASCAL_IQ2",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/kernels/cuda/iq_kernels.cu",
+     "line": 7500,
+     "backend": "cuda",
+     "fn": "env_on"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:155",
+    "docs/OLDER_GPUS.md:165"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Pascal sm_61/62 mode 8: specialize raw 2048x512 IQ2_XXS gate/up and IQ2_XXS or Q2_K down. Requires the experimental Pascal build.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -77967,13 +78000,13 @@
   {
    "name": "STRATA_PREFILL_DENSE_DP4A",
    "backends": [
-    "cuda-hip"
+    "cuda"
    ],
    "reads": [
     {
      "file": "engine/src/prefill/dense_dp4a.cuh",
      "line": 304,
-     "backend": "cuda-hip",
+     "backend": "cuda",
      "fn": "getenv"
     }
    ],

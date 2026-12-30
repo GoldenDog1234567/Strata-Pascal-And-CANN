@@ -1,12 +1,12 @@
-// src/kernels/native_expert_bench.cpp - the grouped native experts on real GGUF rows: one AMD layout against
-// another, bit for bit, and each one's time.
+// src/kernels/native_expert_bench.cpp - the grouped native experts on real GGUF rows: two layouts, bit for
+// bit, and each one's time. Build for the model's geometry (e.g. STRATA_GEOMETRY=q4_lite for Qwen4).
 //
 //     build/native_expert_bench <shard1.gguf> <layer[,layer...]> <groups> <tokens per group> <ref mode> <mode> [iters]
 //     build/native_expert_bench --nibble <shard.gguf> <layer[,layer...]> [--t 1,2,3,4,5,6] [--share 0,50] [--plans 200]
 //                               [--trials 7] [--mode -1|0] [--variant -1|0|1]
 //
-// Modes are STRATA_EXP_MODE values.  A group is one expert (distinct blobs, ~2 MB each, so G >= 8 does not fit
-// in L2); its entries read distinct tokens of an 8-token window.  The output must be bitwise equal to the
+// Modes are STRATA_EXP_MODE values.  A group is one expert; its entries read distinct tokens of an
+// 8-token window.  The output must be finite and bitwise equal to the
 // reference mode's: the verify window's text depends on it.
 //
 // --nibble (STRATA_EXPERT_NIBBLE, strata/core/expert_nibble.hpp): the layer's 512 experts as GGUF blobs (P, the
@@ -20,20 +20,21 @@
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
-#include "ggml.h"
-
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -42,83 +43,131 @@ namespace K = strata::kernels;
 
 int nibble_main(int argc, char** argv);
 
-int main(int argc, char** argv) {
+#define NB_CK(x)                                                                                                    \
+    do {                                                                                                            \
+        cudaError_t e_ = (x);                                                                                       \
+        if (e_ != cudaSuccess) {                                                                                    \
+            std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_));                 \
+            std::exit(2);                                                                                           \
+        }                                                                                                           \
+    } while (0)
+
+int main(int argc, char** argv) try {
     setvbuf(stdout, nullptr, _IONBF, 0);
     if (argc >= 2 && std::strcmp(argv[1], "--nibble") == 0) return nibble_main(argc, argv);
-    if (argc < 7) {
+    if (argc < 7 || argc > 8) {
         std::fprintf(stderr, "usage: native_expert_bench <shard1.gguf> <layer[,layer]> <groups> <tokens> <ref mode> <mode> [iters]\n");
         return 2;
     }
-    strata::GgufFile gguf(argv[1]);
+    constexpr auto& geom = strata::core::kCompiledGeometry;
+    constexpr int64_t H = geom.n_embd, FF = geom.n_ff;
+    auto number = [](const char* text, int lo, int hi) {
+        int n = 0;
+        const auto end = text + std::strlen(text);
+        const auto r = std::from_chars(text, end, n);
+        if (r.ec != std::errc{} || r.ptr != end || n < lo || n > hi)
+            throw std::runtime_error(std::string("expected an integer in ") + std::to_string(lo) + ".." + std::to_string(hi) + ": " + text);
+        return n;
+    };
     std::vector<int> layers;
     {
         std::stringstream ss(argv[2]);
         std::string t;
-        while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
+        while (std::getline(ss, t, ',')) layers.push_back(number(t.c_str(), 0, geom.n_layers - 1));
+        if (layers.empty() || std::string(argv[2]).back() == ',') throw std::runtime_error("empty layer");
     }
-    const int G = std::atoi(argv[3]), T = std::atoi(argv[4]), mref = std::atoi(argv[5]), mode = std::atoi(argv[6]);
-    const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
-    const int NTOK = 8;
-    if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
-    const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
+    constexpr int NTOK = 8;
+    const int T = number(argv[4], 1, NTOK), mref = number(argv[5], -1, 8), mode = number(argv[6], -1, 8);
+    const int iters = argc > 7 ? number(argv[7], 1, (std::numeric_limits<int>::max)()) : 200;
+    const auto model = strata::GgufModel::open(argv[1]);
+    int experts = (int) geom.n_expert;
+    if (const auto* count = model.meta().get("qwen4exp.expert_count")) {   // pruned packs may have fewer experts
+        if (!strata::meta_is_int_type(count->type) || !count->u || count->u > (uint64_t) geom.n_expert)
+            throw std::runtime_error("invalid qwen4exp.expert_count for this build");
+        experts = (int) count->u;
+    }
+    const int G = number(argv[3], 1, experts), NE = G * T;
+    // BENCH_CAP=n: launch for n possible groups (the engine passes n_tokens * K), G real.
+    const char* cap = std::getenv("BENCH_CAP");
+    const int CAP = cap ? std::max(G, number(cap, 0, 65535)) : G, CAPE = std::max(NE, CAP);
+    std::printf("H %lld FF %lld experts %d cap %d; gu includes SwiGLU + q8_1; median of 3 x %d iterations\n",
+                (long long) H, (long long) FF, experts, CAP, iters);
     int failures = 0;
-    cudaStream_t s;
-    cudaStreamCreate(&s);
-    cudaEvent_t e0, e1;
-    cudaEventCreate(&e0);
-    cudaEventCreate(&e1);
+    cudaStream_t s = nullptr;
+    cudaEvent_t e0 = nullptr, e1 = nullptr;
     for (int l : layers) {
         const strata::TensorInfo* t[3] = {};
         const char* roles[3] = {"gate", "up", "down"};
-        for (const auto& ti : gguf.tensors())
-            for (int r = 0; r < 3; ++r)
-                if (ti.name == "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight") t[r] = &ti;
-        if (!t[0] || !t[1] || !t[2]) { std::printf("layer %d: no expert tensors\n", l); ++failures; continue; }
+        size_t sh[3] = {};
+        for (int r = 0; r < 3; ++r) {
+            const std::string name = "blk." + std::to_string(l) + ".ffn_" + roles[r] + "_exps.weight";
+            t[r] = model.find(name, &sh[r]);
+            const uint64_t cols = r < 2 ? H : FF, rows = r < 2 ? FF : H;
+            if (!t[r]) throw std::runtime_error("missing " + name);
+            if (t[r]->shape != std::vector<uint64_t>{cols, rows, (uint64_t) experts})
+                throw std::runtime_error(name + ": expected [" + std::to_string(cols) + ", " + std::to_string(rows) + ", " +
+                                         std::to_string(experts) + "]");
+            if (!model.in_bounds(*t[r], sh[r])) throw std::runtime_error(name + ": invalid blocks or truncated tensor");
+            const auto& shard = model.shard(sh[r]);
+            const uint64_t end = t[r]->offset + strata::tensor_payload_bytes(*t[r]);
+            for (const auto& other : shard.tensors())
+                if (&other != t[r] && other.offset < end &&
+                    (other.offset >= t[r]->offset || strata::tensor_payload_bytes(other) > t[r]->offset - other.offset))
+                    throw std::runtime_error(name + ": overlaps " + other.name);
+        }
+        if (t[0]->type != t[1]->type) throw std::runtime_error(t[1]->name + ": gate and up types differ");
+        if (!K::native_expert_supported(t[0]->type, t[2]->type, H, FF))
+            throw std::runtime_error(t[0]->name + ": unsupported expert format pair");
         cpu::NativeFmt f;
         std::string err;
         if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF, f, err)) {
             std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
         }
-        cpu::NativeFmt ff;    // the full expert's geometry, for strides into the GGUF
-        if (!cpu::native_fmt((int) t[0]->type, (int) t[2]->type, H, FF_FULL, ff, err)) {
-            std::printf("layer %d: %s\n", l, err.c_str()); ++failures; continue;
+        const auto L = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
+        if (L.tail_off || L.gu_row != f.gu_row || L.d_row != f.d_row || L.up_off != f.up_off ||
+            L.down_off != f.down_off || L.bytes != f.bytes)
+            throw std::runtime_error(t[0]->name + ": expected matching raw CPU/GPU layouts without scale tails");
+        const size_t dsz = f.bytes - f.down_off;
+        const size_t stride[3] = {f.up_off, f.up_off, dsz}, off[3] = {0, f.up_off, f.down_off};
+        const uint8_t* data[3];
+        for (int r = 0; r < 3; ++r) {
+            if (strata::tensor_payload_bytes(*t[r]) != stride[r] * experts)
+                throw std::runtime_error(t[r]->name + ": wrong bytes per expert");
+            data[r] = model.shard(sh[r]).tensor_data(*t[r]);
         }
-        const size_t dsz = f.bytes - f.down_off, dsz_full = ff.bytes - ff.down_off;
-        const size_t drow = dsz / H, drow_full = dsz_full / H;
+        std::printf("layer %d: row bytes %zu/%zu, up +%zu down +%zu blob %zu\n", l, f.gu_row, f.d_row, f.up_off, f.down_off, f.bytes);
         std::vector<uint8_t> blobs((size_t) G * f.bytes);
         for (int g = 0; g < G; ++g) {
-            const size_t E = (size_t) ((g * 37 + 5) % 256);
+            const size_t E = (size_t) ((g * (experts % 37 ? 37 : 1) + 5) % experts);
             uint8_t* b = blobs.data() + (size_t) g * f.bytes;
-            std::memcpy(b, gguf.tensor_data(*t[0]) + E * ff.up_off, f.up_off);
-            std::memcpy(b + f.up_off, gguf.tensor_data(*t[1]) + E * ff.up_off, f.up_off);
-            for (int64_t r = 0; r < H; ++r)
-                std::memcpy(b + f.down_off + r * drow, gguf.tensor_data(*t[2]) + E * dsz_full + r * drow_full, drow);
+            for (int r = 0; r < 3; ++r) std::memcpy(b + off[r], data[r] + E * stride[r], stride[r]);
         }
         std::mt19937 rng(17 + l);
         std::normal_distribution<float> nd(0.f, 1.f);
         std::vector<float> x((size_t) NTOK * H);
         for (auto& v : x) v = nd(rng);
-        const int NE = G * T;
-        // BENCH_CAP=n: the launch is sized for n possible groups (the engine passes n_tokens * K), G of them real: what the empty block rows cost
-        const int CAP = std::getenv("BENCH_CAP") ? std::max(G, std::atoi(std::getenv("BENCH_CAP"))) : G, CAPE = std::max(NE, CAP);
         std::vector<unsigned long long> ptr(G);
         std::vector<int32_t> start(G + 1), dst(NE), tok(NE);
-        const auto L = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
+        if (!s) {
+            NB_CK(cudaStreamCreate(&s));
+            NB_CK(cudaEventCreate(&e0));
+            NB_CK(cudaEventCreate(&e1));
+        }
         uint8_t* dblob;
         void *dx, *dxq, *dscr;
         float* dout;
         unsigned long long* dptr;
         int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc((void**) &dblob, blobs.size());
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36);
-        cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF));
-        cudaMalloc((void**) &dout, (size_t) NE * H * 4);
-        cudaMalloc((void**) &dptr, (size_t) G * 8);
-        cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4);
-        cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, (size_t) NE * 4);
-        cudaMalloc((void**) &dtok, (size_t) NE * 4);
+        NB_CK(cudaMalloc((void**) &dblob, blobs.size()));
+        NB_CK(cudaMalloc(&dx, x.size() * 4));
+        NB_CK(cudaMalloc(&dxq, (size_t) NTOK * H / 32 * 36));
+        NB_CK(cudaMalloc(&dscr, K::native_expert_scratch_bytes(CAPE, FF)));
+        NB_CK(cudaMalloc((void**) &dout, (size_t) NE * H * 4));
+        NB_CK(cudaMalloc((void**) &dptr, (size_t) G * 8));
+        NB_CK(cudaMalloc((void**) &dstart, (size_t) (G + 1) * 4));
+        NB_CK(cudaMalloc((void**) &dn, 4));
+        NB_CK(cudaMalloc((void**) &ddst, (size_t) NE * 4));
+        NB_CK(cudaMalloc((void**) &dtok, (size_t) NE * 4));
         for (int g = 0; g < G; ++g) {
             ptr[g] = (unsigned long long) (dblob + (size_t) g * f.bytes);
             start[g] = g * T;
@@ -128,54 +177,64 @@ int main(int argc, char** argv) {
             }
         }
         start[G] = NE;
-        cudaMemcpy(dblob, blobs.data(), blobs.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dptr, ptr.data(), (size_t) G * 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dn, &G, 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
+        NB_CK(cudaMemcpy(dblob, blobs.data(), blobs.size(), cudaMemcpyHostToDevice));
+        NB_CK(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+        NB_CK(cudaMemcpy(dptr, ptr.data(), (size_t) G * 8, cudaMemcpyHostToDevice));
+        NB_CK(cudaMemcpy(dstart, start.data(), (size_t) (G + 1) * 4, cudaMemcpyHostToDevice));
+        NB_CK(cudaMemcpy(dn, &G, 4, cudaMemcpyHostToDevice));
+        NB_CK(cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice));
+        NB_CK(cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice));
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
         auto run = [&](int m, int phase) {
             K::native_expert_set_mode(m, phase);
             K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, CAP, CAPE, dxq, dscr, dout, s);
         };
         std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
-        cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
+        NB_CK(cudaMemsetAsync(dout, 0xff, got.size() * 4, s));
         run(mref, 0);
-        cudaMemcpyAsync(ref.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost, s);
-        cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
+        NB_CK(cudaMemcpyAsync(ref.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost, s));
+        NB_CK(cudaMemsetAsync(dout, 0xff, got.size() * 4, s));
         run(mode, 0);
-        cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
-        if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
+        NB_CK(cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s));
+        NB_CK(cudaStreamSynchronize(s));
         size_t ndiff = 0;
         double worst = 0;
-        for (size_t i = 0; i < ref.size(); ++i)
+        for (size_t i = 0; i < ref.size(); ++i) {
+            if (!std::isfinite(ref[i]) || !std::isfinite(got[i])) {
+                std::fprintf(stderr, "layer %d: non-finite or unwritten output at %zu\n", l, i);
+                return 1;
+            }
             if (std::memcmp(&ref[i], &got[i], 4) != 0) {
                 ++ndiff;
                 worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
             }
+        }
         auto time = [&](int m, int phase) {
             for (int i = 0; i < 10; ++i) run(m, phase);
-            cudaEventRecord(e0, s);
+            NB_CK(cudaEventRecord(e0, s));
             for (int i = 0; i < iters; ++i) run(m, phase);
-            cudaEventRecord(e1, s);
-            cudaEventSynchronize(e1);
+            NB_CK(cudaEventRecord(e1, s));
+            NB_CK(cudaEventSynchronize(e1));
             float ms = 0;
-            cudaEventElapsedTime(&ms, e0, e1);
+            NB_CK(cudaEventElapsedTime(&ms, e0, e1));
             return 1e3 * ms / iters;
         };
         const double gu_b = (double) G * 2 * f.up_off, d_b = (double) G * dsz;
-        double us[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}};
-        for (int round = 0; round < 3; ++round)   // interleaved, the minimum: the clocks wander between runs
+        double samples[2][3][3], us[2][3];
+        for (int round = 0; round < 3; ++round)
             for (int k = 0; k < 2; ++k)
-                for (int p = 0; p < 3; ++p) us[k][p] = std::fmin(us[k][p], time(k ? mode : mref, p));
+                for (int p = 0; p < 3; ++p) samples[k][p][round] = time(k ? mode : mref, p);
+        for (int k = 0; k < 2; ++k)
+            for (int p = 0; p < 3; ++p) {
+                std::sort(samples[k][p], samples[k][p] + 3);
+                us[k][p] = samples[k][p][1];
+            }
         uint64_t fnv = 1469598103934665603ull;   // FNV-1a of the output bytes: equal hashes across two builds = bitwise equal outputs
         for (size_t i = 0; i < got.size() * 4; ++i) fnv = (fnv ^ reinterpret_cast<const uint8_t*>(got.data())[i]) * 1099511628211ull;
         std::printf("hash %016llx\n", (unsigned long long) fnv);
         std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
                     " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s) | %s\n",
-                    l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
+                    l, t[0]->type_name(), t[2]->type_name(), G, T,
                     mref, us[0][0], us[0][1], gu_b / us[0][1] / 1e3, us[0][2], d_b / us[0][2] / 1e3,
                     mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
                     ndiff ? "DIFFERS" : "bitwise equal");
@@ -187,8 +246,16 @@ int main(int argc, char** argv) {
         cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     }
+    if (s) {
+        NB_CK(cudaEventDestroy(e0));
+        NB_CK(cudaEventDestroy(e1));
+        NB_CK(cudaStreamDestroy(s));
+    }
     std::printf("native_expert_bench: %d differing\n", failures);
     return failures ? 1 : 0;
+} catch (const std::exception& ex) {
+    std::fprintf(stderr, "native_expert_bench: %s\n", ex.what());
+    return 2;
 }
 
 // ------------------------------------------------------------------------------------------------ --nibble
@@ -196,15 +263,6 @@ int main(int argc, char** argv) {
 namespace {
 
 namespace nib = strata::core::nibble;
-
-#define NB_CK(x)                                                                                                    \
-    do {                                                                                                            \
-        cudaError_t e_ = (x);                                                                                       \
-        if (e_ != cudaSuccess) {                                                                                    \
-            std::fprintf(stderr, "%s:%d %s: %s\n", __FILE__, __LINE__, #x, cudaGetErrorString(e_));                 \
-            std::exit(2);                                                                                           \
-        }                                                                                                           \
-    } while (0)
 
 struct NbPlan {
     int ng = 0, ne = 0, t = 0;
@@ -378,7 +436,7 @@ int nibble_main(int argc, char** argv) {
         c.on = true;
         const nib::LayerVram V = nib::plan_layer(l, f, c);
         if (!V.on) {
-            std::printf("layer %d: %s is not converted\n", l, ggml_type_name((ggml_type) f.gu_type));
+            std::printf("layer %d: %s is not converted\n", l, t[0]->type_name());
             continue;
         }
         // the 512 blobs (P) and their 4-bit slots (N, the engine's transcoder)
@@ -417,7 +475,7 @@ int nibble_main(int argc, char** argv) {
         const auto Lr = K::native_expert_layout(f.gu_type, f.d_type, H, FF);
         const auto Ln = K::native_expert_layout_nib(f.gu_type, f.d_type, H, FF);
         std::printf("layer %2d %-7s/%-6s: 512 experts, blob %zu B, 4-bit slot %llu B\n", l, nib::fmt_name(f.gu_type),
-                    ggml_type_name((ggml_type) f.d_type), f.bytes, (unsigned long long) V.slot_bytes);
+                    t[2]->type_name(), f.bytes, (unsigned long long) V.slot_bytes);
         // one set of plans: every plan's out rows compared first, then P and N timed interleaved, phase 0 (the whole
         // step) and 1 (gate/up + SwiGLU/q8_1), us per launch (median of the trials)
         auto bench = [&](const std::vector<NbPlan>& ps, int tt, double us[2][2]) -> long long {

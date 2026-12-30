@@ -152,6 +152,19 @@ The `paired` tag means the Q4_K or Q5_K kernel reads two weight groups together 
 Run `STRATA_PASCAL_DP4A=2 ctest --preset cuda-pascal-sm61 -R '^mmvq_il_parity$'` to compare the fixed-width
 path with the four-row kernel. The test shifts a copy of the same weights by four bytes to force the fallback.
 
+`STRATA_PASCAL_IQ2=1` opts into fixed-width MoE experts in an experimental Pascal build on sm_61/62.
+It needs mode 8 and raw 2048×512 IQ2_XXS gate/up weights with IQ2_XXS or Q2_K down weights. The kernel
+decodes the signs and magnitudes in shared memory, without repacking the model. Look for
+`Pascal IQ2_XXS 2048x512 mode 8` in the log. Other shapes, converted weights, mode 0 and calls with
+`STRATA_NO_SUB16_GU=1` use the regular kernels. Leave the switch unset or set it to `0` to turn it off.
+
+To check the quantized intermediate rows and the final output, run these commands from `engine/`:
+
+```sh
+cmake --build --preset cuda-pascal-sm61 --target iq_multi_parity -j 1
+STRATA_PASCAL_IQ2=1 ./build/cuda-pascal-sm61/iq_multi_parity
+```
+
 #### Mixed Pascal and Volta build
 
 ```sh
