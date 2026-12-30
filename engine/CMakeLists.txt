@@ -11,6 +11,19 @@
 # the worst of both outcomes.
 cmake_minimum_required(VERSION 3.24)
 project(strata VERSION 0.1.98 LANGUAGES CXX)
+# The first Ascend port builds standalone kernels and their parity test, not a serving engine.
+option(STRATA_ENABLE_CANN "EXPERIMENTAL: build Ascend 310P kernels only (docs/CANN.md)" OFF)
+if(STRATA_ENABLE_CANN)
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_HIP_GFX906 OR STRATA_ENABLE_SYCL)
+    message(FATAL_ERROR "STRATA_ENABLE_CANN needs a separate build directory with other GPU backends off")
+  endif()
+  option(STRATA_BUILD_TESTS "Build the Ascend parity test" ON)
+  if(STRATA_BUILD_TESTS)
+    enable_testing()
+  endif()
+  add_subdirectory(src/kernels/cann)
+  return()
+endif()
 include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_geometry.cmake)   # -DSTRATA_GEOMETRY=<name>: the model shape the kernels are compiled for (default flash_next, no flag added)
 # The build is cut by backend (cleanup 5.4): each file below only DEFINES macros (strata_<part>()), which run here, in this scope, at the place their
 # block used to be - so this file reads in the order the old single CMakeLists.txt evaluated.
