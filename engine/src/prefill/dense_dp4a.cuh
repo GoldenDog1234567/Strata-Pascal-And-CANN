@@ -308,6 +308,101 @@ inline int enabled_cc(int dev) {
     return result;
 }
 
+// Q4_K and Q5_K store adjacent groups of 32 in the same 32 bytes. Stage
+// both groups together: one weight fetch and two barriers per 64 inputs.
+// Keep the two FP32 updates separate and in the original order.
+template<int GTYPE, int Rows>
+__global__ void __launch_bounds__(256) pascal_k45_pair(
+    const uint8_t* __restrict__ w, const int4* __restrict__ x,
+    const float* __restrict__ xs, const float* __restrict__ xsum, float* __restrict__ y,
+    int T, int N, int K, int64_t ldy, float beta) {
+    static_assert(GTYPE == 12 || GTYPE == 13);
+    constexpr int M = 16 * Rows, bytes = GTYPE == 12 ? 144 : 176;
+    const int tx = threadIdx.x, ty = threadIdx.y, tid = ty * 16 + tx;
+    const int m0 = blockIdx.y * M, n0 = blockIdx.x * 64;
+    const int r = tid / 4, lane = tid % 4, ns = K / 32;
+    __shared__ int4 sx[2][M][2];
+    __shared__ int sw[2][64][9];  // odd stride: adjacent columns read different banks
+    __shared__ float sxs[2][M], sxsum[2][M], sws[2][64], swm[2][64];
+    float acc[Rows][4] = {};
+    for (int s = 0; s < ns; s += 2) {
+        // Four lanes stage 64 Q8 bytes. The scales and original sums are
+        // loaded by contiguous threads, not by one lane in every four.
+        if (r < M) {
+            const int group = s + lane / 2;
+            const int idx = 2 * ((m0 + r) * ns + group) + lane % 2;
+            sx[lane / 2][r][lane % 2] = m0 + r < T ? x[idx] : int4{};
+        }
+        if (tid < 2 * M) {
+            const int i = tid % M, h = tid / M, idx = (m0 + i) * ns + s + h;
+            sxs[h][i] = m0 + i < T ? xs[idx] : 0.0f;
+            sxsum[h][i] = m0 + i < T ? xsum[idx] : 0.0f;
+        }
+        const int n = n0 + r, j = s % 8;
+        const auto* p = w + (size_t(n < N ? n : 0) * (K / 256) + s / 8) * bytes;
+        uint2 lo = {}, hi = {};
+        if (n < N) {
+            lo = reinterpret_cast<const uint2*>(p + (GTYPE == 12 ? 16 : 48) + 16 * j)[lane];
+            if constexpr (GTYPE == 13) hi = reinterpret_cast<const uint2*>(p + 16)[lane];
+        }
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            sw[h][r][2 * lane]     = unpack_k4<GTYPE>(lo.x, hi.x, j + h);
+            sw[h][r][2 * lane + 1] = unpack_k4<GTYPE>(lo.y, hi.y, j + h);
+        }
+        if (lane == 0) {
+            // Each 16-bit load covers two adjacent scales or minima.
+            const auto* scales = reinterpret_cast<const uint16_t*>(p + 4) + (j / 2) % 2;
+            const unsigned a = scales[0], b = scales[2], c = scales[4];
+            const unsigned sc = j < 4 ? a & 0x3f3f : ((a & 0xc0c0) >> 2) | (c & 0x0f0f);
+            const unsigned mn = j < 4 ? b & 0x3f3f : ((b & 0xc0c0) >> 2) | ((c >> 4) & 0x0f0f);
+            const float2 dm = __half22float2(*reinterpret_cast<const half2*>(p));
+            #pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                sws[h][r] = dm.x * float((sc >> (8 * h)) & 255);
+                swm[h][r] = dm.y * float((mn >> (8 * h)) & 255);
+            }
+        }
+        __syncthreads();
+        #pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int dots[Rows][4] = {};
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                #pragma unroll
+                for (int col = 0; col < 4; ++col) {
+                    const int b = sw[h][tx + 16 * col][k];
+                    #pragma unroll
+                    for (int i = 0; i < Rows; ++i) {
+                        const int a = reinterpret_cast<const int*>(sx[h][ty + 16 * i])[k];
+                        dots[i][col] = dp4a_s8(a, b, dots[i][col]);
+                    }
+                }
+            }
+            #pragma unroll
+            for (int col = 0; col < 4; ++col) {
+                #pragma unroll
+                for (int i = 0; i < Rows; ++i) {
+                    const int mi = ty + 16 * i, nj = tx + 16 * col;
+                    acc[i][col] += float(dots[i][col]) * (sxs[h][mi] * sws[h][nj]) - sxsum[h][mi] * swm[h][nj];
+                }
+            }
+        }
+        __syncthreads();
+    }
+    #pragma unroll
+    for (int i = 0; i < Rows; ++i) {
+        #pragma unroll
+        for (int col = 0; col < 4; ++col) {
+            const int m = m0 + ty + 16 * i, n = n0 + tx + 16 * col;
+            if (m < T && n < N) {
+                const size_t idx = m * ldy + n;
+                y[idx] = beta == 0.0f ? acc[i][col] : acc[i][col] + beta * y[idx];
+            }
+        }
+    }
+}
+
 inline bool try_run(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y,
                     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx,
                     void* scratch, int64_t scratch_elems, void* stream) {
@@ -337,14 +432,27 @@ inline bool try_run(const uint16_t* X, int ggml_type, const void* W_blocks, floa
     if (cudaGetLastError() != cudaSuccess) return false;
 
     const int64_t out_ldy = ldy > 0 ? ldy : N;
-    // A second 32-row tile repeats the weight reads. Only pay for that on
-    // narrow projections, where 64x64 launches too few blocks to fill the GPU.
-    const bool small = (cc == 61 || cc == 62) && need_sum && (T == 32 || (T <= 64 && N <= 512));
+    const bool pascal_k45 = (cc == 61 || cc == 62) && need_sum;
+    // The paired kernel uses int4 loads and 32-bit activation offsets.
+    const bool paired = pascal_k45 && T > 32 && !(reinterpret_cast<uintptr_t>(scratch) & 15u) &&
+                        T <= 65535 * 64 && N <= INT32_MAX && K <= INT32_MAX && (T + 63) * (K / 16) <= INT32_MAX;
+    const bool small = !paired && pascal_k45 && (T == 32 || (T <= 64 && N <= 512));
     const unsigned tile = small ? 32 : 64;
-    const dim3 grid((unsigned)((N + tile - 1) / tile), (unsigned)((T + tile - 1) / tile));
+    const unsigned rows = paired && T <= 48 ? 48 : tile;
+    const dim3 grid((unsigned)((N + tile - 1) / tile), (unsigned)((T + rows - 1) / rows));
     const dim3 block(16, tile / 4);
     const auto* wb = reinterpret_cast<const uint8_t*>(W_blocks);
-    if (small && ggml_type == 12) dense_kquant_dp4a_prefill_kernel<12, 2><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+    if (paired) {
+        const auto* x = reinterpret_cast<const int4*>(x_q8);
+        if (ggml_type == 12) {
+            if (rows == 48) pascal_k45_pair<12, 3><<<grid, block, 0, cs>>>(wb, x, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+            else            pascal_k45_pair<12, 4><<<grid, block, 0, cs>>>(wb, x, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+        } else {
+            if (rows == 48) pascal_k45_pair<13, 3><<<grid, block, 0, cs>>>(wb, x, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+            else            pascal_k45_pair<13, 4><<<grid, block, 0, cs>>>(wb, x, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+        }
+    }
+    else if (small && ggml_type == 12) dense_kquant_dp4a_prefill_kernel<12, 2><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
     else if (small)           dense_kquant_dp4a_prefill_kernel<13, 2><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
     else if (ggml_type == 8)  dense_kquant_dp4a_prefill_kernel<8> <<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
     else if (ggml_type == 12) dense_kquant_dp4a_prefill_kernel<12><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
@@ -353,8 +461,9 @@ inline bool try_run(const uint16_t* X, int ggml_type, const void* W_blocks, floa
     if (cudaGetLastError() != cudaSuccess) return false;
     static std::atomic<bool> logged[16] = {};
     if (!logged[dev].load(std::memory_order_relaxed) && !logged[dev].exchange(true)) {
-        std::fprintf(stderr, "strata prefill: dense dp4a ON for CUDA%d (sm_%d), type %d T=%lld N=%lld K=%lld tile=%u; "
-                     "STRATA_PREFILL_DENSE_DP4A=0 turns it off\n", dev, cc, ggml_type, (long long) T, (long long) N, (long long) K, tile);
+        std::fprintf(stderr, "strata prefill: dense dp4a ON for CUDA%d (sm_%d), type %d T=%lld N=%lld K=%lld tile=%ux%u%s; "
+                     "STRATA_PREFILL_DENSE_DP4A=0 turns it off\n", dev, cc, ggml_type, (long long) T, (long long) N, (long long) K,
+                     rows, tile, paired ? " paired" : "");
     }
     return true;
 }

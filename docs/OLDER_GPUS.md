@@ -139,8 +139,18 @@ Two optional prompt kernels can change results. Set the variable before starting
   FP32 scratch for those products, but sums them in a different order. Run `STRATA_PASCAL_BF16_NARROW=1 ctest
   --preset cuda-pascal-sm61 -R '^gemm_bf16_parity$'` to check it on your card.
 
-`STRATA_PASCAL_DP4A` controls **decode** separately. Pascal uses the four-row Q4_K kernel for one to four columns
-by default. Set it to `0` to compare with regular dispatch. On sm_60 the dot product is emulated.
+The `paired` tag means the Q4_K or Q5_K kernel reads two weight groups together and sums them in order. It uses
+48×64 tiles for 33–48 prompt rows and 64×64 for longer prompts. It needs 16-byte aligned scratch space.
+
+`STRATA_PASCAL_DP4A` controls **decode** separately for Q4_K products with one to four columns:
+
+- `1` (default): share activations across four output rows. On sm_60 the dot product is emulated.
+- `2`: on sm_61/62, use a fixed-width kernel for weights aligned to 16 bytes. The output row count must be a
+  multiple of 16 for input width 512, or a multiple of 4 for widths 2048 and 4096. Otherwise the engine uses `1`.
+- `0`: use regular dispatch.
+
+Run `STRATA_PASCAL_DP4A=2 ctest --preset cuda-pascal-sm61 -R '^mmvq_il_parity$'` to compare the fixed-width
+path with the four-row kernel. The test shifts a copy of the same weights by four bytes to force the fallback.
 
 #### Mixed Pascal and Volta build
 

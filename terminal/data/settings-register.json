@@ -68351,7 +68351,7 @@
     }
    ],
    "parse": "flag",
-   "default_state": null,
+   "default_state": "on",
    "code_default": null,
    "engine_sets": [],
    "engine_defaults": [
@@ -68372,7 +68372,8 @@
    "launch_sets": [],
    "launch_reads": [],
    "doc_mentions": [
-    "docs/OLDER_GPUS.md:142"
+    "docs/OLDER_GPUS.md:145",
+    "docs/OLDER_GPUS.md:152"
    ],
    "first_commit": "027184d4e0",
    "first_date": "2026-12-21",
@@ -68381,7 +68382,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "cuda",
-   "note": "Default on Pascal sm_60/61/62: four-row Q4_K decode for 1-4 columns, with emulated DP4A on sm_60. Set to 0 to use the regular dispatcher.",
+   "note": "Pascal Q4_K decode, 1-4 columns: 1 (default) uses the four-row kernel, 2 enables aligned fixed-width kernels on sm_61/62 for K=512/2048/4096, 0 uses regular dispatch. DP4A is emulated on sm_60.",
    "retire_after": "",
    "retired_in": ""
   },

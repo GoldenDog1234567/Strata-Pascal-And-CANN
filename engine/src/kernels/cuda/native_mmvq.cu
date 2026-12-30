@@ -1705,6 +1705,96 @@ __global__ void b6_mmvq_rows_hip_occ_kernel(const typename F::Block* __restrict_
 #endif
 
 #if !defined(__HIPCC__)
+// Pascal Q4_K: the 144-byte block and its header are both 16-byte aligned
+// when the matrix is. Fetch dm and all scale pairs with one vector load.
+__device__ __forceinline__ Q4KTraits::W pascal_q4k_load(const Q4KBlock* p, int lane) {
+    const int j = (lane % 16) / 4;
+    const auto* q = reinterpret_cast<const int*>(p->qs) + 8 * j + lane % 4;
+    const uint4 header = *reinterpret_cast<const uint4*>(p);
+    const int shift = (j & 1) * 16;
+    const unsigned d = header.y >> shift, m = header.z >> shift, t = header.w >> shift;
+    Q4KTraits::W w{};
+    w.v[0] = q[0];
+    w.v[1] = q[4];
+    w.dm = __halves2half2(__ushort_as_half(uint16_t(header.x)), __ushort_as_half(uint16_t(header.x >> 16)));
+    w.aux[0] = j < 2 ? d & 0x3f3f : ((d & 0xc0c0) >> 2) | (t & 0x0f0f);
+    w.aux[1] = j < 2 ? m & 0x3f3f : ((m & 0xc0c0) >> 2) | ((t >> 4) & 0x0f0f);
+    return w;
+}
+
+// Keep B6's DP4A, quantized-byte minimum term, lane assignment and FP32
+// addition order. All four warps participate in the final reductions.
+template<int K, int NCOLS>
+__global__ void __launch_bounds__(128) pascal_q4k_fixed(const Q4KBlock* __restrict__ w,
+        const Q81Block* __restrict__ x, float* __restrict__ y, int n_out) {
+    using XB = B6X<Q4KTraits>;
+    static_assert(K == 512 || K == 2048 || K == 4096);
+    constexpr int nb = K / QK;
+    const int lane = threadIdx.x, warp = threadIdx.y;
+    // Two blocks at K=512 fill exactly one warp. Assign independent rows
+    // to the other warps instead of having them publish zero partials.
+    const int tid = K == 512 ? lane : warp * WARP + lane;
+    const int row0 = K == 512 ? int(blockIdx.x) * 16 + warp * 4 : int(blockIdx.x) * 4;
+    float acc[NCOLS][4] = {};
+#pragma unroll 1
+    for (int b = tid / Q4KTraits::T; b < nb; b += Q4KTraits::BPI) {
+        XB::X xv[NCOLS];
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c)
+            xv[c] = XB::xload(x + c * (K / Q8K) + b * Q4KTraits::KBY, Q4KTraits::kqs(tid));
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const auto wv = pascal_q4k_load(w + std::size_t(row0 + r) * nb + b, lane);
+#pragma unroll
+            for (int c = 0; c < NCOLS; ++c) acc[c][r] += XB::dot(wv, xv[c]);
+        }
+    }
+    if constexpr (K == 512) {
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                const float v = warp_sum(acc[c][r] + 0.0f);  // preserve the sign after adding empty warps
+                if (lane == r) y[std::size_t(c) * n_out + row0 + r] = v;
+            }
+        }
+    } else {
+        __shared__ float partial[4][NCOLS][4][WARP];
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) partial[warp][c][r][lane] = acc[c][r];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int c = 0; c < NCOLS; ++c) {
+            float v = partial[0][c][warp][lane];
+#pragma unroll
+            for (int a = 1; a < 4; ++a) v += partial[a][c][warp][lane];
+            v = warp_sum(v);
+            if (lane == 0) y[std::size_t(c) * n_out + row0 + warp] = v;
+        }
+    }
+}
+
+template<int NCOLS>
+void pascal_q4k_launch(int mode, const Q4KBlock* w, const Q81Block* x, float* y, int k, int n, cudaStream_t s) {
+    const dim3 threads(WARP, WARPS);
+    if (mode == 2 && !(reinterpret_cast<uintptr_t>(w) & 15u) && n % 4 == 0) {
+        if (k == 512 && n % 16 == 0) {
+            pascal_q4k_fixed<512, NCOLS><<<n / 16, threads, 0, s>>>(w, x, y, n);
+            return;
+        }
+        if (k == 2048 || k == 4096) {
+            if (k == 2048) pascal_q4k_fixed<2048, NCOLS><<<n / 4, threads, 0, s>>>(w, x, y, n);
+            else           pascal_q4k_fixed<4096, NCOLS><<<n / 4, threads, 0, s>>>(w, x, y, n);
+            return;
+        }
+    }
+    const unsigned blocks = unsigned((std::size_t(n) + 3) / 4);
+    b6_mmvq_rows_kernel<Q4KTraits, NCOLS, 4><<<blocks, threads, 0, s>>>(w, x, y, k, n);
+}
+
 // 114-SM Ada, Qwen4-35B DFlash2 verify. K is fixed, so each lane has an exact
 // trip count. In particular, a K=2048 IQ4_XS row has only 8 blocks: the last
 // two warps in the generic CTA would just publish zeros and leave. Preserve
@@ -5862,19 +5952,17 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(y);
     validate_stream(stream);
 #if !defined(__HIPCC__)
-    if (ncols <= 4 && pascal_dp4a::use_q4k_rows()) {
+    if (const int mode = ncols <= 4 ? pascal_dp4a::q4k_mode() : 0) {
         // Share each activation fragment across four rows. Keep the same
         // quantized-byte sum (not ds.y) and reduction as the interleaved dot.
         const auto* w = static_cast<const Q4KBlock*>(weights);
         const auto* x = static_cast<const Q81Block*>(x_q8_1);
         const auto s = static_cast<cudaStream_t>(stream);
-        const dim3 threads(WARP, WARPS);
-        const unsigned blocks = unsigned((std::size_t(n_out) + 3) / 4);
         switch (ncols) {
-            case 1: b6_mmvq_rows_kernel<Q4KTraits, 1, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 2: b6_mmvq_rows_kernel<Q4KTraits, 2, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 3: b6_mmvq_rows_kernel<Q4KTraits, 3, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
-            case 4: b6_mmvq_rows_kernel<Q4KTraits, 4, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 1: pascal_q4k_launch<1>(mode, w, x, y, n_in, n_out, s); break;
+            case 2: pascal_q4k_launch<2>(mode, w, x, y, n_in, n_out, s); break;
+            case 3: pascal_q4k_launch<3>(mode, w, x, y, n_in, n_out, s); break;
+            case 4: pascal_q4k_launch<4>(mode, w, x, y, n_in, n_out, s); break;
         }
         launch_check();
         return;

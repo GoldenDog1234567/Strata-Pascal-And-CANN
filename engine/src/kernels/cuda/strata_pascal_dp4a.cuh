@@ -106,17 +106,18 @@ k_pascal_q80_dp4a_4x(const uint8_t* __restrict__ w_q80,
     }
 }
 
-inline bool pascal_dp4a_enabled() {
+inline int pascal_dp4a_mode() {
     static const int env = [] {
         const char* v = std::getenv("STRATA_PASCAL_DP4A");
-        return (v && v[0]) ? (v[0] != '0' ? 1 : 0) : -1;
+        if (v && v[0] == '0') return 0;
+        return v && v[0] == '2' && !v[1] ? 2 : 1;
     }();
-    return env != 0;
+    return env;
 }
 
 inline bool launch_pascal_q80(const void* weights, const void* x_q8_1, float* y,
                               int n_in, int n_out, int ncols, cudaStream_t s) {
-    if (!pascal_dp4a_enabled() || ncols < 1 || ncols > 4 || (n_in & 31) != 0 || n_out <= 0) return false;
+    if (!pascal_dp4a_mode() || ncols < 1 || ncols > 4 || (n_in & 31) != 0 || n_out <= 0) return false;
     const unsigned grid = static_cast<unsigned>((n_out + 15) / 16);
     const auto* w = static_cast<const uint8_t*>(weights);
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
@@ -129,18 +130,22 @@ inline bool launch_pascal_q80(const void* weights, const void* x_q8_1, float* y,
     }
 }
 
-inline bool use_q4k_rows() {
-    static strata::core::PerDeviceFlag<> is_pascal;
+inline int q4k_mode() {
+    static strata::core::PerDeviceFlag<> is_pascal, native_dot;
     int dev = 0;
-    if (!pascal_dp4a_enabled() || cudaGetDevice(&dev) != cudaSuccess) return false;
-    return is_pascal.get(dev, [](int d) {
-        int major = 0;
-        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess) {
+    const int mode = pascal_dp4a_mode();
+    if (!mode || cudaGetDevice(&dev) != cudaSuccess) return 0;
+    const auto capability = [](int d, cudaDeviceAttr attr) {
+        int value = -1;
+        if (cudaDeviceGetAttribute(&value, attr, d) != cudaSuccess) {
             (void) cudaGetLastError();
-            return false;
+            return -1;
         }
-        return major == 6;
-    });
+        return value;
+    };
+    if (!is_pascal.get(dev, [&](int d) { return capability(d, cudaDevAttrComputeCapabilityMajor) == 6; })) return 0;
+    if (mode == 2 && native_dot.get(dev, [&](int d) { return capability(d, cudaDevAttrComputeCapabilityMinor) >= 1; })) return 2;
+    return 1;
 }
 
 }  // namespace strata::kernels::pascal_dp4a

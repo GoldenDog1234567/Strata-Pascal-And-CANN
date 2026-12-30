@@ -103,6 +103,7 @@ void persist_window(cudaStream_t s, void* w, std::size_t wbytes, bool on) {
 struct Case {
     const char* name;
     int type, n_in, n_out, block_elems, block_bytes, scale_at[2];
+    bool pascal_q4k = false;
 };
 // the engine's dense shapes: qkv 10240 / gate 6144 / out 2560 (GDN), q 12288 / k,v 512 / o 2560 (QSA), the head
 const Case CASES[] = {
@@ -116,6 +117,10 @@ const Case CASES[] = {
     // Qwen4 input widths with a partial final four-row tile. Parity only.
     {"Q4_K odd rows 2048x513", 12, 2048, 513, 256, 144, {0, 2}},
     {"Q4_K odd rows 8192x255", 12, 8192, 255, 256, 144, {0, 2}},
+    {"Q4_K Pascal 512x2048", 12, 512, 2048, 256, 144, {0, 2}, true},
+    {"Q4_K Pascal 2048x512", 12, 2048, 512, 256, 144, {0, 2}, true},
+    {"Q4_K Pascal 4096x2048", 12, 4096, 2048, 256, 144, {0, 2}, true},
+    {"Q4_K Pascal 512x516", 12, 512, 516, 256, 144, {0, 2}, true},  // partial 16-row CTA
     {"IQ4_XS odd rows 2048x513", 23, 2048, 513, 256, 136, {0, -1}},
     {"Q5_K 2560x12288", 13, 2560, 12288, 256, 176, {0, 2}},
     {"Q5_K 2560x6144", 13, 2560, 6144, 256, 176, {0, 2}},
@@ -158,7 +163,7 @@ bool ck(cudaError_t e, const char* what) {
 }
 
 int run_case(const Case& c, bool bench, cudaStream_t s) {
-    if (std::strstr(c.name, "odd") != nullptr) bench = false;   // parity-only shape: not a timing cell of the table
+    if (std::strstr(c.name, "odd") || c.pascal_q4k) bench = false;   // parity-only shapes
     if (c.type == 13 && c.n_out > 100000 && !bench) { /* the head: parity too, just big */ }
     const std::size_t wbytes = native_mmvq_weight_bytes(c.type, c.n_in, c.n_out);
     std::mt19937 rng(77u + (unsigned) c.type * 31u + (unsigned) c.n_out);
@@ -183,6 +188,20 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         if (!ck(cudaMalloc(&dw[i], wbytes), "malloc w") || !ck(cudaMemcpy(dw[i], w.data(), wbytes, cudaMemcpyHostToDevice), "copy w"))
             return 1;
     }
+    // Q4KBlock needs only 4-byte alignment. In mode 2 a copy shifted by four
+    // bytes forces the mode 1 kernel on the same data, even with IL disabled.
+    uint8_t* shifted = nullptr;
+    if (c.pascal_q4k) {
+        int dev = 0;
+        cudaDeviceProp prop{};
+        if (!ck(cudaGetDevice(&dev), "get device") || !ck(cudaGetDeviceProperties(&prop, dev), "device properties")) return 1;
+        if (prop.major == 6 && prop.minor >= 1) {
+            dw.push_back(nullptr);
+            if (!ck(cudaMalloc(&dw.back(), wbytes + 4), "malloc shifted w")) return 1;
+            shifted = static_cast<uint8_t*>(dw.back()) + 4;
+            if (!ck(cudaMemcpy(shifted, w.data(), wbytes, cudaMemcpyHostToDevice), "copy shifted w")) return 1;
+        }
+    }
     int bad = 0;
     if (bench && g_persist && !g_ab) persist_window(s, dw[0], wbytes, true);
     g_gap_now = g_gap_bytes;
@@ -205,12 +224,22 @@ int run_case(const Case& c, bool bench, cudaStream_t s) {
         quantize_q8_1_rows(dx, T, c.n_in, xq, s);
         if (T >= 2) native_q8_1_interleave(xq, xil, c.n_in, T, s);
         native_mmvq(c.type, dw[0], xq, yref, c.n_in, c.n_out, T, s);
-        ck(cudaStreamSynchronize(s), "ref");
+        if (!ck(cudaStreamSynchronize(s), "ref")) return 1;
         auto gap = [&]() {   // --gap: other weights' reads between the timed calls (the window's traffic)
             for (int j = 1; j <= gap_copies; ++j) native_mmvq(c.type, dw[j], xq, yref, c.n_in, c.n_out, T, s);
         };
         std::vector<uint32_t> a((std::size_t) T * c.n_out), b(a.size());
-        ck(cudaMemcpy(a.data(), yref, ybytes, cudaMemcpyDeviceToHost), "read ref");
+        if (!ck(cudaMemcpy(a.data(), yref, ybytes, cudaMemcpyDeviceToHost), "read ref")) return 1;
+        if (shifted && T <= 4) {
+            if (!ck(cudaMemsetAsync(yil, 0xff, ybytes, s), "poison shifted output")) return 1;
+            native_mmvq(c.type, shifted, xq, yil, c.n_in, c.n_out, T, s);
+            if (!ck(cudaStreamSynchronize(s), "shifted") ||
+                !ck(cudaMemcpy(b.data(), yil, ybytes, cudaMemcpyDeviceToHost), "read shifted")) return 1;
+            if (a != b) {
+                ++bad;
+                std::printf("FAIL %s T=%d: weights +4 differ from aligned weights\n", c.name, T);
+            }
+        }
         double best_ref = 0, best_il[5] = {0, 0, 0, 0, 0};
         std::vector<std::array<double, 5>> pf_il(g_pf.size(), std::array<double, 5>{0, 0, 0, 0, 0});   // per --pf variant
         int table_r = 0;

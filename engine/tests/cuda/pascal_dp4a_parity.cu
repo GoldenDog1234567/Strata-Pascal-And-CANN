@@ -18,7 +18,8 @@ void check(cudaError_t status) {
     }
 }
 
-bool run(Type type, int k, cudaStream_t stream, int t = 67, float beta = 1.0f, bool fractional = false) {
+bool run(Type type, int k, cudaStream_t stream, int t = 67, float beta = 1.0f, bool fractional = false,
+         bool offset_scratch = false) {
     // Partial tiles on both axes, both beta paths, and untouched columns past N.
     constexpr int n = 73, ld = 80;
     const auto& info = *strata::quant::type_info(type);
@@ -52,13 +53,16 @@ bool run(Type type, int k, cudaStream_t stream, int t = 67, float beta = 1.0f, b
     const auto aligned = [](size_t bytes) { return (bytes + 255) & ~size_t(255); };
     const int planes = (type == Type::Q4_K || type == Type::Q5_K) ? 2 : 1;
     const size_t bytes = aligned(x.size()) + planes * aligned(x.size() / 32 * sizeof(float));
-    check(cudaMalloc(&scratch, bytes));
+    // Eight-byte alignment is valid for the original kernel, but must not
+    // enter the paired kernel's 16-byte activation loads.
+    const int offset = offset_scratch ? 4 : 0;
+    check(cudaMalloc(&scratch, bytes + offset * sizeof(*scratch)));
     check(cudaMemcpyAsync(dx, x.data(), x.size() * 2, cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(dw, w.data(), w.size(), cudaMemcpyHostToDevice, stream));
     check(cudaMemcpyAsync(dy, y.data(), y.size() * 4, cudaMemcpyHostToDevice, stream));
     const auto launch = [&](size_t capacity) {
         return strata::prefill::dense_dp4a::try_run(dx, int(type), dw, dy, t, n, k, ld, beta, k,
-                                                    scratch, capacity, stream);
+                                                    scratch + offset, capacity, stream);
     };
     const bool undersized = launch(bytes / 2 - 1);
     const bool ran = launch(bytes / 2);
@@ -98,8 +102,8 @@ bool run(Type type, int k, cudaStream_t stream, int t = 67, float beta = 1.0f, b
             }
         }
     }
-    std::printf("%s T=%d K=%d beta=%g%s: exact, including padding\n", info.name, t, k, beta,
-                fractional ? " fractional" : "");
+    std::printf("%s T=%d K=%d beta=%g%s%s: exact, including padding\n", info.name, t, k, beta,
+                fractional ? " fractional" : "", offset_scratch ? " scratch+8" : "");
     return true;
 }
 }  // namespace
@@ -118,6 +122,11 @@ int main() {
               run(Type::Q5_K, 512, st, 43, 0.0f) && run(Type::Q8_0, 96, st, 33, 0.0f);
     for (Type type : {Type::Q4_K, Type::Q5_K, Type::Q6_K, Type::Q8_0})
         ok = run(type, 256, st, 33, 0.0f, true) && ok;
+    for (Type type : {Type::Q4_K, Type::Q5_K}) {
+        ok = run(type, 512, st, 48, 0.5f, true) && ok;
+        ok = run(type, 512, st, 49, 0.5f, true) && ok;
+        ok = run(type, 512, st, 43, 0.5f, true, true) && ok;
+    }
     check(cudaStreamDestroy(st));
     return ok ? 0 : 1;
 }
