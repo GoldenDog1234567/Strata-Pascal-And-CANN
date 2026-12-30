@@ -27,6 +27,8 @@
 
 #if defined(__CUDACC__) || defined(__HIPCC__)
 #define STRATA_HD __host__ __device__
+#elif defined(__CCE__) && defined(__aicore__)
+#define STRATA_HD __aicore__
 #else
 #define STRATA_HD
 #endif
@@ -36,7 +38,7 @@ namespace strata::kernels {
 /// Round-to-nearest-even f32 -> fp16, returned as raw bits.
 STRATA_HD inline uint16_t f16_from_f32(float f) {
     uint32_t x;
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CCE__)
     __builtin_memcpy(&x, &f, 4);
 #else
     std::memcpy(&x, &f, 4);
@@ -93,7 +95,7 @@ STRATA_HD inline float f32_from_f16(uint16_t h) {
         out = sign | ((ex - 15 + 127) << 23) | (man << 13);
     }
     float f;
-#if defined(__HIP_DEVICE_COMPILE__)
+#if defined(__HIP_DEVICE_COMPILE__) || defined(__CCE__)
     __builtin_memcpy(&f, &out, 4);
 #else
     std::memcpy(&f, &out, 4);

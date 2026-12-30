@@ -1,41 +1,75 @@
-#include "kernel_operator.h"
-#include "fp32.hpp"
+#include "convert.hpp"
 
 using namespace AscendC;
 using namespace strata_cann;
 
-// The 310P AI Core has vector FP32 sqrt and divide. Avoid the low-precision Rsqrt.
-__aicore__ inline void normalize(const LocalTensor<float>& out, const LocalTensor<float>& x,
-                                 const LocalTensor<float>& scratch, const LocalTensor<float>& sum,
-                                 uint32_t count, float factor, float eps) {
-    Mul(out, x, x, count);
-    ReduceSum(sum, out, scratch, count);
-    // RMS scales the sum by 1/cols; GDN uses the full sum. Epsilon comes after that choice.
-    Muls(sum, sum, factor, 1);
-    Adds(sum, sum, eps, 1);
-    Sqrt(sum, sum, 1);
-    const auto event = GetTPipePtr()->FetchEventID(HardEvent::V_S);
-    SetFlag<HardEvent::V_S>(event);
-    WaitFlag<HardEvent::V_S>(event);
-    Duplicate(scratch, sum.GetValue(0), count);
-    Div(out, x, scratch, count);
+extern "C" __global__ __aicore__ void strata_qsa_gate(GM_ADDR attn, GM_ADDR query, GM_ADDR dst,
+                                                     uint32_t heads, uint32_t dim, uint32_t fp16) {
+    TPipe pipe;
+    TQue<TPosition::VECIN, 1> input;
+    TQue<TPosition::VECOUT, 1> output;
+    TBuf<TPosition::VECCALC> scratch;
+    pipe.InitBuffer(input, 1, 2 * dim * sizeof(float));
+    pipe.InitBuffer(output, 1, dim * sizeof(float));
+    pipe.InitBuffer(scratch, 4 * dim * sizeof(float));
+    auto x = buffer(attn, heads * dim);
+    auto q = buffer(query, 2 * heads * dim);
+    auto tmp = scratch.Get<float>();
+    for (uint32_t h = GetBlockIdx(); h < heads; h += GetBlockNum()) {
+        auto src = input.AllocTensor<float>();
+        DataCopy(src, x[h * dim], dim);
+        DataCopy(src[dim], q[(2 * h + 1) * dim], dim);
+        input.EnQue(src);
+        auto in = input.DeQue<float>();
+        auto out = output.AllocTensor<float>();
+        sigmoid(tmp, in[dim], tmp[dim], dim);
+        if (fp16) {
+            Mul(tmp, tmp, in, dim);
+            convert(out.ReinterpretCast<uint16_t>(), tmp, tmp[dim].ReinterpretCast<int32_t>(), dim, false);
+        } else Mul(out, tmp, in, dim);
+        input.FreeTensor(in);
+        output.EnQue(out);
+        auto result = output.DeQue<float>();
+        if (fp16) DataCopy(buffer<uint16_t>(dst, heads * dim)[h * dim], result.ReinterpretCast<uint16_t>(), dim);
+        else DataCopy(buffer(dst, heads * dim)[h * dim], result, dim);
+        output.FreeTensor(result);
+    }
 }
 
-extern "C" __global__ __aicore__ void strata_fp32(GM_ADDR data, GM_ADDR aux, uint32_t kind, uint32_t n,
-                                                 uint32_t width, float factor, float eps) {
+// softplus(x) = max(x, 0) + log1p(exp(-abs(x))). Recover the bits lost in 1+t
+// for negative logits: log1p(t) ~= log(u) + (t - (u - 1)) / u, u = fl(1+t).
+__aicore__ inline void softplus(const LocalTensor<float>& dst, const LocalTensor<float>& x,
+                                const LocalTensor<float>& t, const LocalTensor<float>& u, uint32_t count) {
+    Abs(t, x, count);
+    Muls(t, t, -1.0f, count);
+    Exp(t, t, count);
+    Adds(u, t, 1.0f, count);
+    Adds(dst, u, -1.0f, count);
+    Sub(t, t, dst, count);
+    Div(t, t, u, count);
+    Ln(u, u, count);
+    Add(t, t, u, count);
+    Maxs(dst, x, 0.0f, count);
+    Add(dst, dst, t, count);
+}
+
+extern "C" __global__ __aicore__ void strata_fp32(GM_ADDR data, GM_ADDR aux, GM_ADDR extra, GM_ADDR dst,
+                                                 uint32_t kind, uint32_t n, uint32_t width, float factor, float eps) {
     TPipe pipe;
-    TQue<TPosition::VECIN, 1> input, second;
+    TQue<TPosition::VECIN, 1> input;
     TQue<TPosition::VECOUT, 1> output;
     TBuf<TPosition::VECCALC> scratch, sum;
-    GlobalTensor<float> x, other;
-    x.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(data), n);
-    other.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(aux), kind == weighted_rms ? width : n);
-    pipe.InitBuffer(input, 1, width * sizeof(float));
+    const bool third = kind == decay_gate || kind == out_norm;
+    const bool second = kind == add || kind == weighted_rms || third;
+    const bool broadcast = kind == weighted_rms || kind == decay_gate;
+    auto x = buffer(data, n);
+    auto other = buffer(aux, broadcast ? width : n);
+    auto weights = buffer(extra, width);
+    auto y = buffer(dst, n);
+    pipe.InitBuffer(input, 1, (1 + second + third) * width * sizeof(float));
     pipe.InitBuffer(output, 1, width * sizeof(float));
-    const bool binary = kind == add || kind == weighted_rms;
-    if (binary) pipe.InitBuffer(second, 1, width * sizeof(float));
-    if (kind == rms || kind == weighted_rms || kind == l2) {
-        pipe.InitBuffer(scratch, width * sizeof(float));
+    if (kind != scale && kind != add && kind != silu) {
+        pipe.InitBuffer(scratch, (third ? 2 : 1) * width * sizeof(float));
         pipe.InitBuffer(sum, 32);
     }
 
@@ -44,12 +78,9 @@ extern "C" __global__ __aicore__ void strata_fp32(GM_ADDR data, GM_ADDR aux, uin
         const uint32_t count = n - offset < width ? n - offset : width;
         auto src = input.AllocTensor<float>();
         DataCopy(src, x[offset], count);
+        if (second) DataCopy(src[width], other[broadcast ? 0 : offset], count);
+        if (third) DataCopy(src[2 * width], weights, count);
         input.EnQue(src);
-        if (binary) {
-            auto rhs = second.AllocTensor<float>();
-            DataCopy(rhs, other[kind == add ? offset : 0], count);
-            second.EnQue(rhs);
-        }
 
         auto in = input.DeQue<float>();
         auto out = output.AllocTensor<float>();
@@ -58,21 +89,28 @@ extern "C" __global__ __aicore__ void strata_fp32(GM_ADDR data, GM_ADDR aux, uin
         } else if (kind == silu) {
             Silu(out, in, count);
         } else if (kind == add) {
-            auto rhs = second.DeQue<float>();
-            Add(out, in, rhs, count);
-            second.FreeTensor(rhs);
+            Add(out, in, in[width], count);
+        } else if (kind == beta_gate) {
+            sigmoid(out, in, scratch.Get<float>(), count);
+        } else if (kind == decay_gate) {
+            auto tmp = scratch.Get<float>();
+            Add(in, in, in[width], count);
+            softplus(out, in, tmp, tmp[width], count);
+            Mul(out, out, in[2 * width], count);
         } else {
-            normalize(out, in, scratch.Get<float>(), sum.Get<float>(), count, factor, eps);
-            if (kind == weighted_rms) {
-                auto weights = second.DeQue<float>();
-                Mul(out, out, weights, count);
-                second.FreeTensor(weights);
+            auto tmp = scratch.Get<float>();
+            normalize(out, in, tmp, sum.Get<float>(), count, factor, eps);
+            if (kind == weighted_rms) Mul(out, out, in[width], count);
+            if (kind == out_norm) {
+                Mul(out, out, in[2 * width], count);
+                sigmoid(tmp, in[width], tmp[width], count);
+                Mul(out, out, tmp, count);
             }
         }
         output.EnQue(out);
         input.FreeTensor(in);
         auto result = output.DeQue<float>();
-        DataCopy(x[offset], result, count);
+        DataCopy(y[offset], result, count);
         output.FreeTensor(result);
     }
 }

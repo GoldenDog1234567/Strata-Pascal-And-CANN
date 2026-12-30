@@ -1,0 +1,343 @@
+#include "convert.hpp"
+#include "strata/kernels/f16_bits.hpp"
+
+using namespace AscendC;
+using namespace strata_cann;
+
+// Q8_0 divides in double before rounding to the nearest even integer. A
+// correctly rounded FP32 quotient can differ only if it lands on a half.
+// Resolve those lanes exactly with the two 24-bit significands (no FP64 on m200).
+__aicore__ inline int32_t round_half(uint32_t x, uint32_t scale) {
+    uint32_t ex = (x >> 23) & 255, es = scale >> 23;
+    uint32_t mx = (x & 0x7fffff) | (ex ? 0x800000 : 0);
+    uint32_t ms = (scale & 0x7fffff) | (es ? 0x800000 : 0);
+    // |x|/scale is between 0.5 and 127. The shifts are at most seven bits.
+    int shift = int(ex ? ex : 1) - int(es ? es : 1);
+    if (shift > 0) mx <<= shift;
+    else ms <<= -shift;
+    uint32_t q = mx / ms;
+    const uint32_t twice = 2 * (mx - q * ms);
+    if (twice > ms || (twice == ms && (q & 1))) ++q;
+    return x >> 31 ? -int32_t(q) : int32_t(q);
+}
+
+// Below 2^-119 the Q8_0 scale may be subnormal. Express all magnitudes
+// in units of 2^-149 to avoid a flushed divisor and clamp before int8 cast.
+__aicore__ inline uint32_t tiny_units(uint32_t bits) {
+    const uint32_t exponent = (bits >> 23) & 255, fraction = bits & 0x7fffff;
+    return exponent ? (fraction | 0x800000u) << (exponent - 1) : fraction;
+}
+
+__aicore__ inline void tiny_q80(const LocalTensor<uint32_t>& bits, const LocalTensor<int32_t>& ints) {
+    uint32_t maximum = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint32_t a = tiny_units(bits.GetValue(i));
+        if (a > maximum) maximum = a;
+    }
+    const uint32_t scale = (maximum + 63) / 127;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const uint32_t word = bits.GetValue(i), a = tiny_units(word);
+        uint32_t q = scale ? a / scale : (a ? 128 : 0);
+        const uint32_t twice = 2 * (a - q * scale);
+        if (scale && (twice > scale || (twice == scale && (q & 1)))) ++q;
+        const uint32_t limit = word >> 31 ? 128 : 127;
+        if (q > limit) q = limit;
+        ints.SetValue(i, word >> 31 ? -int32_t(q) : int32_t(q));
+    }
+    fence<HardEvent::S_V>();
+}
+
+__aicore__ inline void quant_block(const LocalTensor<float>& x, const LocalTensor<float>& tmp,
+                                   TQue<TPosition::VECOUT, 1>& output, const GlobalTensor<uint8_t>& dst, bool k) {
+    const uint32_t n = k ? 256 : 32;
+    auto values = tmp[256];
+    auto ints = tmp[512].ReinterpretCast<int32_t>();
+    auto peak = tmp[768];
+    auto d = peak[8];
+    auto out = output.AllocTensor<uint8_t>();
+    Duplicate(out.ReinterpretCast<uint16_t>(), uint16_t(0), 16);
+    Abs(tmp, x, n);
+    ReduceMax(peak, tmp, values, n, k);
+    fence<HardEvent::V_S>();
+    const uint32_t magnitude = peak.ReinterpretCast<uint32_t>().GetValue(0);
+    if (k && magnitude == 0) {
+        Duplicate(out[32].ReinterpretCast<uint16_t>(), uint16_t(0), 144);
+    } else {
+        if (k) {
+            // Use the signed first maximum, including when magnitudes tie.
+            const uint32_t index = peak.ReinterpretCast<uint32_t>().GetValue(1);
+            Duplicate(tmp, x.GetValue(index), 8);
+            Duplicate(d, -127.0f, 8);
+            Div(d, d, tmp, 8);
+            fence<HardEvent::V_S>();
+            Muls(values, x, d.GetValue(0), n);
+            Duplicate(tmp, 1.0f, 8);
+            Div(out.ReinterpretCast<float>(), tmp, d, 8);
+            Cast(ints, values, RoundMode::CAST_RINT, n);
+        } else if (magnitude < 0x04000000) {
+            tiny_q80(x.ReinterpretCast<uint32_t>(), ints);
+        } else {
+            Duplicate(tmp, 127.0f, 8);
+            Div(d, peak, tmp, 1);
+            fence<HardEvent::V_S>();
+            const float scale = d.GetValue(0);
+            out.ReinterpretCast<uint16_t>().SetValue(0, strata::kernels::f16_from_f32(scale));
+            fence<HardEvent::S_V>();
+            Duplicate(tmp, scale, n);
+            Div(values, x, tmp, n);
+            Cast(ints, values, RoundMode::CAST_RINT, n);
+            Cast(tmp, ints, RoundMode::CAST_NONE, n);
+            Sub(tmp, values, tmp, n);
+            Abs(tmp, tmp, n);
+            ReduceMax(peak, tmp, values, n);
+            fence<HardEvent::V_S>();
+            if (peak.ReinterpretCast<uint32_t>().GetValue(0) == 0x3f000000) {
+                const uint32_t bits = d.ReinterpretCast<uint32_t>().GetValue(0);
+                for (uint32_t i = 0; i < 32; ++i) {
+                    if (tmp.ReinterpretCast<uint32_t>().GetValue(i) == 0x3f000000)
+                        ints.SetValue(i, round_half(x.ReinterpretCast<uint32_t>().GetValue(i), bits));
+                }
+                fence<HardEvent::S_V>();
+            }
+        }
+        Cast(values, ints, RoundMode::CAST_NONE, n);
+        auto halves = tmp.ReinterpretCast<half>();
+        Cast(halves, values, RoundMode::CAST_NONE, n);
+        Cast(out[32].ReinterpretCast<int8_t>(), halves, RoundMode::CAST_TRUNC, n);
+        if (k) {
+            // Each signed 16-byte sum is exact in FP32 and fits int16_t.
+            BlockReduceSum(tmp, values, 4, 64, 1, 1, 8);
+            PairReduceSum(values, tmp, 1, 32, 1, 1, 8);
+            Cast(ints, values, RoundMode::CAST_RINT, 16);
+            Cast(out[288].ReinterpretCast<int16_t>(), ints, RoundMode::CAST_NONE, 16);
+        }
+    }
+    output.EnQue(out);
+    auto result = output.DeQue<uint8_t>();
+    // m200 DMA needs a whole 32-byte block in UB but only element alignment
+    // in GM. Overwrite the padding *inside* this block, never the next scale.
+    DataCopy(dst, result, 32);
+    PipeBarrier<PIPE_MTE3>();
+    DataCopy(dst[k ? 4 : 2], result[32], k ? 288 : 32);
+    output.FreeTensor(result);
+}
+
+extern "C" __global__ __aicore__ void strata_quant(GM_ADDR data, GM_ADDR blocks, GM_ADDR superblocks,
+                                                  GM_ADDR rounded, GM_ADDR up, GM_ADDR products,
+                                                  uint32_t n, uint32_t images) {
+    TPipe pipe;
+    TQue<TPosition::VECIN, 1> input;
+    TQue<TPosition::VECOUT, 1> output;
+    TBuf<TPosition::VECCALC> scratch;
+    const bool fused = images & swilu;
+    pipe.InitBuffer(input, 1, (fused ? 512 : 256) * sizeof(float));
+    pipe.InitBuffer(output, 1, fused ? 1024 : 512);
+    pipe.InitBuffer(scratch, 784 * sizeof(float));
+    auto x = buffer(data, n);
+    auto small = buffer<uint8_t>(blocks, n / 32 * q80_bytes);
+    auto large = buffer<uint8_t>(superblocks, n / 256 * q8k_bytes);
+    auto bits = buffer<uint16_t>(rounded, n);
+    const uint32_t step = images & (bf | q8k) ? 256 : 32;
+    for (uint64_t i = GetBlockIdx() * step; i < n; i += GetBlockNum() * step) {
+        auto src = input.AllocTensor<float>();
+        DataCopy(src, x[i], step);
+        if (fused) DataCopy(src[step], buffer(up, n)[i], step);
+        input.EnQue(src);
+        auto in = input.DeQue<float>();
+        auto tmp = scratch.Get<float>();
+        if (fused) {
+            // Quantize the very same FP32 products that we expose to the caller.
+            // Each core owns disjoint blocks, including when products == data.
+            Silu(tmp, in, step);
+            Mul(in, tmp, in[step], step);
+            auto out = output.AllocTensor<float>();
+            DataCopy(out, in, step);
+            output.EnQue(out);
+            auto result = output.DeQue<float>();
+            DataCopy(buffer(products, n)[i], result, step);
+            output.FreeTensor(result);
+        }
+        if (images & q80) {
+            for (uint32_t j = 0; j < step; j += 32)
+                quant_block(in[j], tmp, output, small[(i + j) / 32 * q80_bytes], false);
+        }
+        if (images & q8k) quant_block(in, tmp, output, large[i / 256 * q8k_bytes], true);
+        if (images & bf) {
+            auto out = output.AllocTensor<uint16_t>();
+            convert(out, in, tmp.ReinterpretCast<int32_t>(), step, true);
+            output.EnQue(out);
+            auto result = output.DeQue<uint16_t>();
+            DataCopy(bits[i], result, step);
+            output.FreeTensor(result);
+        }
+        input.FreeTensor(in);
+    }
+}
+
+__aicore__ inline void unpack_q8(TQue<TPosition::VECIN, 1>& queue, const GlobalTensor<uint8_t>& packed,
+                                 const LocalTensor<float>& dst, const LocalTensor<half>& tmp, bool k) {
+    const uint32_t n = k ? 256 : 32;
+    auto raw = queue.AllocTensor<uint8_t>();
+    DataCopy(raw, packed, 32);
+    DataCopy(raw[32], packed[k ? 4 : 2], n);
+    queue.EnQue(raw);
+    auto in = queue.DeQue<uint8_t>();
+    Cast(tmp, in[32].ReinterpretCast<int8_t>(), RoundMode::CAST_NONE, n);
+    Cast(dst, tmp, RoundMode::CAST_NONE, n);
+    fence<HardEvent::V_S>();
+    const float scale = k ? in.ReinterpretCast<float>().GetValue(0)
+                          : strata::kernels::f32_from_f16(in.ReinterpretCast<uint16_t>().GetValue(0));
+    Muls(dst, dst, scale, n);
+    queue.FreeTensor(in);
+}
+
+extern "C" __global__ __aicore__ void strata_dequant(GM_ADDR blocks, GM_ADDR data, uint32_t n, uint32_t k) {
+    TPipe pipe;
+    TQue<TPosition::VECIN, 1> input;
+    TQue<TPosition::VECOUT, 1> output;
+    TBuf<TPosition::VECCALC> scratch;
+    const uint32_t step = k ? 256 : 32;
+    const uint32_t bytes = k ? q8k_bytes : q80_bytes;
+    pipe.InitBuffer(input, 1, step + 32);
+    pipe.InitBuffer(output, 1, step * sizeof(float));
+    pipe.InitBuffer(scratch, step * sizeof(half));
+    auto packed = buffer<uint8_t>(blocks, n / step * bytes);
+    auto y = buffer(data, n);
+    for (uint32_t i = GetBlockIdx(); i < n / step; i += GetBlockNum()) {
+        auto out = output.AllocTensor<float>();
+        unpack_q8(input, packed[i * bytes], out, scratch.Get<half>(), k);
+        output.EnQue(out);
+        auto result = output.DeQue<float>();
+        DataCopy(y[i * step], result, step);
+        output.FreeTensor(result);
+    }
+}
+
+// Unpack one byte into four, two or one codes. The byte and scale maps use
+// byte offsets into FP32-sized lanes. Only a single vector of masks and
+// multipliers is needed: its source repeat stride is zero for all rows.
+__aicore__ inline void code_pattern(const LocalTensor<int32_t>& mask, const LocalTensor<float>& factor,
+                                    uint32_t bits) {
+    const uint64_t every = bits == 2 ? 0x1111111111111111ull : 0x5555555555555555ull;
+    for (uint32_t lane = 0; lane < 8 / bits; ++lane) {
+        uint64_t lanes[2] = {every << lane, 0};
+        const uint32_t shift = lane * bits;
+        Duplicate(mask, int32_t(((1u << bits) - 1) << shift), lanes, 1, 1, 8);
+        // 2^-shift is exact. Construct the FP32 exponent without a scalar divide.
+        Duplicate(factor.ReinterpretCast<int32_t>(), int32_t((127 - shift) << 23), lanes, 1, 1, 8);
+    }
+}
+
+extern "C" __global__ __aicore__ void strata_q8_gemv(GM_ADDR blocks, GM_ADDR codes, GM_ADDR scales, GM_ADDR offsets,
+                                                    GM_ADDR dst, uint32_t width, uint32_t rows, uint32_t bits,
+                                                    uint32_t group, float inv_group, float bias, uint32_t mode,
+                                                    uint64_t table_lo, uint64_t table_hi) {
+    TPipe pipe;
+    TQue<TPosition::VECIN, 1> input, metadata;
+    TQue<TPosition::VECOUT, 1> output;
+    TBuf<TPosition::VECCALC> scratch;
+    const bool k = mode & use_k;
+    const uint32_t step = k ? 256 : 32, stride = k ? q8k_bytes : q80_bytes;
+    const uint32_t groups = width / group, per_byte = 8 / bits, bytes = width / per_byte;
+    const uint32_t pitch = (width + 63) / 64 * 64;
+    // The m200 twin clips Gather to the source tensor length even when the
+    // indices repeat. Reserve the expanded extent; DMA only the actual plane.
+    const uint32_t span = mode & use_lut ? pitch : 0;
+    const uint32_t plane = 8 * groups;
+    pipe.InitBuffer(input, 1, bytes > step + 32 ? bytes : step + 32);
+    pipe.InitBuffer(metadata, 1, ((mode & use_offset ? plane : 0) + pitch) * sizeof(float));
+    pipe.InitBuffer(output, 1, 32);
+    pipe.InitBuffer(scratch, (5 * pitch + 128 + span + 8) * sizeof(float));
+    auto act = buffer<uint8_t>(blocks, width / step * stride);
+    auto packed = buffer<uint8_t>(codes, rows * bytes);
+    auto scale = buffer(scales, rows * groups);
+    auto offset = buffer(offsets, rows * groups);
+    auto y = buffer(dst, rows);
+    auto x = scratch.Get<float>();
+    auto row = x[pitch];
+    auto tmp = row[pitch];
+    auto byte_map = tmp[pitch].ReinterpretCast<int32_t>();
+    auto scale_map = byte_map[pitch];
+    auto mask = scale_map[pitch];
+    auto factor = mask[64].ReinterpretCast<float>();
+    auto lut = factor[64];
+    auto sum = lut[span];
+    // Dequantize the activation once per core, before streaming any weight rows.
+    for (uint32_t j = 0; j < width; j += step)
+        unpack_q8(input, act[j / step * stride], x[j], row.ReinterpretCast<half>(), k);
+    CreateVecIndex(tmp, 0.0f, width);
+    Muls(tmp, tmp, inv_group, width);
+    Cast(scale_map, tmp, RoundMode::CAST_FLOOR, width);
+    Muls(scale_map, scale_map, 4, width);
+    if (bits != 8) {
+        CreateVecIndex(row.ReinterpretCast<int32_t>(), 0, width);
+        mask_bits(byte_map, row.ReinterpretCast<int32_t>(), -int32_t(per_byte), width);
+        if (bits == 4) Muls(byte_map, byte_map, 2, width);
+        code_pattern(mask, factor, bits);
+    }
+    if (mode & use_lut) {
+        fence<HardEvent::V_S>();
+        auto entries = tmp.ReinterpretCast<uint64_t>();
+        entries.SetValue(0, table_lo);
+        entries.SetValue(1, table_hi);
+        fence<HardEvent::S_V>();
+        Cast(row.ReinterpretCast<half>(), tmp.ReinterpretCast<int8_t>(), RoundMode::CAST_NONE, 16);
+        Cast(lut, row.ReinterpretCast<half>(), RoundMode::CAST_NONE, 16);
+    }
+    for (uint32_t r = GetBlockIdx() * 8; r < rows; r += GetBlockNum() * 8) {
+        auto meta = metadata.AllocTensor<float>();
+        DataCopy(meta, scale[r * groups], 8 * groups);
+        if (mode & use_offset) DataCopy(meta[8 * groups], offset[r * groups], 8 * groups);
+        metadata.EnQue(meta);
+        auto params = metadata.DeQue<float>();
+        auto out = output.AllocTensor<float>();
+        for (uint32_t i = 0; i < 8; ++i) {
+            auto raw = input.AllocTensor<uint8_t>();
+            DataCopy(raw, packed[(r + i) * bytes], bytes);
+            input.EnQue(raw);
+            auto data = input.DeQue<uint8_t>();
+            auto halves = tmp.ReinterpretCast<half>();
+            Cast(halves, data, RoundMode::CAST_NONE, bytes);
+            input.FreeTensor(data);
+            if (bits == 8) {
+                Cast(row, halves, RoundMode::CAST_NONE, width);
+            } else {
+                Cast(row.ReinterpretCast<int32_t>(), halves, RoundMode::CAST_RINT, bytes);
+                Gather(tmp, row, byte_map.ReinterpretCast<uint32_t>(), 0, width);
+                auto words = tmp.ReinterpretCast<uint16_t>();
+                const BinaryRepeatParams repeat{1, 1, 1, 8, 8, 0};
+                And(words, words, mask.ReinterpretCast<uint16_t>(), 128, pitch / 64, repeat);
+                Cast(row, tmp.ReinterpretCast<int32_t>(), RoundMode::CAST_NONE, width);
+                Mul(row, row, factor, 64, pitch / 64, repeat);
+            }
+            if (mode & use_lut) {
+                Muls(row, row, 4.f, width);
+                Cast(tmp.ReinterpretCast<int32_t>(), row, RoundMode::CAST_RINT, width);
+                Gather(row, lut, tmp.ReinterpretCast<uint32_t>(), 0, width);
+            } else {
+                Adds(row, row, bias, width);
+            }
+            // Keep the gather base 32-byte aligned even for rows with fewer
+            // than eight scales. The row start is part of each byte offset.
+            if (i) Adds(scale_map, scale_map, int32_t(groups * 4), width);
+            auto indices = scale_map.ReinterpretCast<uint32_t>();
+            Gather(tmp, params, indices, 0, width);
+            Mul(row, row, tmp, width);
+            if (mode & use_offset) {
+                Gather(tmp, params[8 * groups], indices, 0, width);
+                Add(row, row, tmp, width);
+            }
+            Mul(row, row, x, width);
+            ReduceSum(sum, row, tmp, width);
+            fence<HardEvent::V_S>();
+            out.SetValue(i, sum.GetValue(0));
+            fence<HardEvent::S_V>();
+        }
+        metadata.FreeTensor(params);
+        Adds(scale_map, scale_map, -int32_t(7 * groups * 4), width);
+        output.EnQue(out);
+        auto result = output.DeQue<float>();
+        DataCopy(y[r], result, 8);
+        output.FreeTensor(result);
+    }
+}

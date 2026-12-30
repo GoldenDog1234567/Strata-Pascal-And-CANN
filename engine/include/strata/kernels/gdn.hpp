@@ -58,7 +58,7 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
 
 /// `ggml_ssm_conv` with the carried state prepended.  Updates `conv_state` in place.
 ///
-///   conv_state (d_conv-1, channels)  the previous d_conv-1 input columns, OLDEST FIRST
+///   conv_state (channels, d_conv-1)  the previous samples of each channel, OLDEST FIRST
 ///   x          (channels,)           the new column
 ///   kW         (channels, d_conv)    the weight in GGML-NATIVE layout: `kW[c*d_conv + i]` is tap i of
 ///                                    channel c.  The manifest gives `ssm_conv1d.weight` ne = [4, 10240],
@@ -68,7 +68,7 @@ void gdn_step(float* state, const float* q, const float* k, const float* v, cons
 ///
 ///   out[c] = sum_{i<d_conv} inp[i][c] * kW[c*d_conv + i],  inp = [conv_state | x]
 ///
-/// `kernel[0]` reads the OLDEST state row and the new input lands in the LAST state row.
+/// Tap zero reads the oldest sample and the new input lands in the last slot of each channel.
 void gdn_conv_step(float* conv_state, const float* x, const float* kW, float* out, int64_t channels,
                    int64_t d_conv, void* stream);
 
