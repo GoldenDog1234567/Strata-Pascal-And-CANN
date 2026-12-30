@@ -15,28 +15,30 @@ macro(strata_cuda_toolchain)
   if(MSVC AND NOT DEFINED CMAKE_CUDA_RUNTIME_LIBRARY)
     set(CMAKE_CUDA_RUNTIME_LIBRARY Shared)
   endif()
-  # #4023: the default below has to be set BEFORE enable_language(CUDA): since CMake 3.18 that call fills an unset
-  # CMAKE_CUDA_ARCHITECTURES with nvcc's own default (sm_75 for CUDA 13), so a test after it never saw "undefined" and
-  # a build with no option was an sm_75 build.  -DCMAKE_CUDA_ARCHITECTURES and the CUDAARCHS environment variable win.
-  set(_strata_cuda_arch_defaulted OFF)
+  # This branch targets Pascal. Set this before enable_language(CUDA) supplies nvcc's default.
+  # Keep a native image for each variant: sm_60 has no DP4A and must not stand in for sm_61.
   if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND NOT DEFINED ENV{CUDAARCHS})
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures")
-    set(_strata_cuda_arch_defaulted ON)
+    set(CMAKE_CUDA_ARCHITECTURES "60-real;61-real;62-real" CACHE STRING "CUDA architectures")
   endif()
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
   # be brought in explicitly for the host-side tests that call cudaMalloc themselves.
   find_package(CUDAToolkit REQUIRED)
-  option(STRATA_EXPERIMENTAL_SM60 "community build for GPUs below compute capability 7.5: Pascal sm_60, Volta sm_70 (#236)" OFF)
   option(STRATA_BW_Q4_BUILD "opt-in Blackwell sm_120a-real build additions for STRATA_BW_Q4=1 (default OFF)" OFF)
-  if(_strata_cuda_arch_defaulted)
-    # a recommendation, not a refusal: the release engine is built for 75;86;89;120, a hand build names its card
-    message(WARNING "Strata: CMAKE_CUDA_ARCHITECTURES was not set, so this build is for ${CMAKE_CUDA_ARCHITECTURES} only (sm_120 = RTX 50). For another "
-                    "card pass it: -DCMAKE_CUDA_ARCHITECTURES=native (the GPUs in this PC), 75 (RTX 20), 86 (RTX 30), "
-                    "89 (RTX 40), or a list like \"86;120\".")
-  endif()
   set(_strata_cuda_below75 OFF)   # an architecture below sm_75 in the list (only with STRATA_EXPERIMENTAL_SM60): tests of sm_75+ device code are not built
-  foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES)
+  # Keep nvcc's -arch=native, but apply the same floor and test gates as for an explicit list.
+  set(_strata_arch_scan ${CMAKE_CUDA_ARCHITECTURES})
+  if("native" IN_LIST _strata_arch_scan AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
+    list(REMOVE_ITEM _strata_arch_scan native)
+    list(APPEND _strata_arch_scan ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
+  endif()
+  set(_strata_pascal_only OFF)
+  if("${_strata_arch_scan}" MATCHES "^6[012](-(real|virtual))?(;6[012](-(real|virtual))?)*$")
+    set(_strata_pascal_only ON)
+    message(STATUS "Strata: Pascal CUDA build (${_strata_arch_scan}); using SIMT kernels without Tensor Cores")
+  endif()
+  option(STRATA_EXPERIMENTAL_SM60 "Pascal sm_60/61/62 and older CUDA paths" ${_strata_pascal_only})
+  foreach(_a IN LISTS _strata_arch_scan)
     string(REGEX REPLACE "(a|-.*$)" "" _base "${_a}")     # 120-real / 120a-real / 120-virtual are still 120
     if(_base MATCHES "^[0-9]+$" AND _base LESS 75)
       set(_strata_cuda_below75 ON)
@@ -47,7 +49,7 @@ macro(strata_cuda_toolchain)
     if(_base STREQUAL "native" OR _base STREQUAL "all" OR _base STREQUAL "all-major")
       continue()
     endif()
-    # STRATA_EXPERIMENTAL_SM60: a Pascal (sm_60, GP100-class) or Volta (sm_70, V100 / Titan V, #236) build.
+    # STRATA_EXPERIMENTAL_SM60: a Pascal (sm_60/61/62) or Volta (sm_70, V100 / Titan V, #236) build.
     # These sit below every architecture the kernels were written for, so two intrinsics are replaced below
     # their arch - `__dp4a` (6.1+) and `__nanosleep` (7.0+) - in include/strata/kernels/dp4a.hpp, which is
     # bit-exact for the first and merely a shorter pause for the second (sm_70 has both).  Community-tested,
@@ -56,8 +58,8 @@ macro(strata_cuda_toolchain)
     if(_base LESS 75 AND NOT STRATA_EXPERIMENTAL_SM60)
       message(FATAL_ERROR
         "Strata needs an NVIDIA GPU of compute capability 7.5 or newer (RTX 20 / 30 / 40 / 50 series), but "
-        "CMAKE_CUDA_ARCHITECTURES is '${CMAKE_CUDA_ARCHITECTURES}'.  (A Pascal sm_60 or Volta sm_70 build is "
-        "-DSTRATA_EXPERIMENTAL_SM60=ON; upstream does not support it.)")
+        "CMAKE_CUDA_ARCHITECTURES='${CMAKE_CUDA_ARCHITECTURES}' includes sm_${_base}. For Pascal (sm_60/61/62) or "
+        "Volta (sm_70), use CUDA 12.x and -DSTRATA_EXPERIMENTAL_SM60=ON (docs/OLDER_GPUS.md).")
     endif()
     if(_base LESS 52)
       message(FATAL_ERROR "CMAKE_CUDA_ARCHITECTURES '${CMAKE_CUDA_ARCHITECTURES}': even the experimental build "
@@ -88,7 +90,7 @@ macro(strata_cuda_toolchain)
   message(STATUS "Strata: CUDA enabled, arch ${CMAKE_CUDA_ARCHITECTURES}")
   set(_strata_gpu_runtime_target CUDA::cudart)
   set(_strata_gpu_blas_target CUDA::cublas)
-  if(TARGET CUDA::cublasLt AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
+  if(NOT _strata_pascal_only AND TARGET CUDA::cublasLt AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
     list(APPEND _strata_gpu_blas_target CUDA::cublasLt)
     add_compile_definitions(STRATA_CUBLASLT_MXFP8=1)
     message(STATUS "Strata: CUDA ${CMAKE_CUDA_COMPILER_VERSION} cuBLASLt MXFP8 (VEC32_UE8M0) dense prefill enabled")
@@ -107,10 +109,6 @@ macro(strata_cuda_pf_own)
     # 120a-real / 121a-real so strata_pf_own keeps its portable architecture list.
     set(_strata_fp4_archs)
     if(NOT STRATA_HIP_GFX906 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 13.0)
-      set(_strata_arch_scan ${CMAKE_CUDA_ARCHITECTURES})
-      if("native" IN_LIST _strata_arch_scan AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
-        list(APPEND _strata_arch_scan ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
-      endif()
       foreach(_a IN LISTS _strata_arch_scan)
         if(_a STREQUAL "all" OR _a STREQUAL "all-major")
           list(APPEND _strata_fp4_archs 120a-real 121a-real)
@@ -143,11 +141,7 @@ macro(strata_cuda_pf_own)
     # whenever 120/121 is in CMAKE_CUDA_ARCHITECTURES; links absent stub elsewhere.
     set(_strata_sm120_q4_archs)
     if(NOT STRATA_HIP_GFX906 AND CMAKE_CUDA_COMPILER_VERSION VERSION_GREATER_EQUAL 12.8)
-      set(_strata_q4_arch_scan ${CMAKE_CUDA_ARCHITECTURES})
-      if("native" IN_LIST _strata_q4_arch_scan AND DEFINED CMAKE_CUDA_ARCHITECTURES_NATIVE)
-        list(APPEND _strata_q4_arch_scan ${CMAKE_CUDA_ARCHITECTURES_NATIVE})
-      endif()
-      foreach(_a IN LISTS _strata_q4_arch_scan)
+      foreach(_a IN LISTS _strata_arch_scan)
         if(_a STREQUAL "all" OR _a STREQUAL "all-major")
           list(APPEND _strata_sm120_q4_archs 120a-real 121a-real)
         else()
@@ -204,6 +198,12 @@ endmacro()
 # the prompt kernels' tests: the fused experts' (linked to ${_strata_pf_tests_lib})
 macro(strata_cuda_prompt_tests)
     if(STRATA_BUILD_TESTS)
+      if(STRATA_EXPERIMENTAL_SM60 AND NOT STRATA_HIP_GFX906)
+        add_executable(pascal_dp4a_parity tests/cuda/pascal_dp4a_parity.cu)
+        target_link_libraries(pascal_dp4a_parity PRIVATE strata_quant CUDA::cudart)
+        add_test(NAME pascal_dp4a_parity COMMAND pascal_dp4a_parity)
+        set_tests_properties(pascal_dp4a_parity PROPERTIES ENVIRONMENT "STRATA_PREFILL_DENSE_DP4A=1" SKIP_RETURN_CODE 77)
+      endif()
       # P4-SPLIT: the engine and Strata's prompt library hold none of llama.cpp's MMQ (names in the bytes, nm, cuobjdump; tools/check_no_mmq.py)
       # The cuobjdump look is named, so a device look that did not run fails the test (exit 3, "NOT RUN (<why>)" in its output).  Each tool
       # gets 600 s (--tool-timeout), under the test's own limit: a slow cuobjdump ends as a named NOT RUN, not as a test killed with no line.

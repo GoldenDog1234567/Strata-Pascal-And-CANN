@@ -1328,13 +1328,116 @@ void bf16_to_f16(const uint16_t* in, uint16_t* out, int64_t n, cudaStream_t st) 
     bf16_to_f16_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, reinterpret_cast<__half*>(out), n);
 }
 #if defined(STRATA_EXPERIMENTAL_SM60)   // Pascal runs only the experimental build
+// Four values per load/store. GP10x has very little FP16 arithmetic throughput;
+// widen in registers and do the math in FP32. BF16 only needs shifts and masks.
+__device__ __forceinline__ float4 pascal_bf16x4(uint2 v) {
+    return make_float4(__uint_as_float(v.x << 16), __uint_as_float(v.x & 0xffff0000u),
+                       __uint_as_float(v.y << 16), __uint_as_float(v.y & 0xffff0000u));
+}
+template <bool F16>
+__device__ __forceinline__ float4 pascal_widen4(uint2 v) {
+    if constexpr (!F16) return pascal_bf16x4(v);
+    return make_float4(__half2float(__ushort_as_half(uint16_t(v.x))), __half2float(__ushort_as_half(v.x >> 16)),
+                       __half2float(__ushort_as_half(uint16_t(v.y))), __half2float(__ushort_as_half(v.y >> 16)));
+}
+template <bool F16>
+__global__ void pascal_widen4_kernel(const uint2* __restrict__ in, float4* __restrict__ out, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n4) out[i] = pascal_widen4<F16>(in[i]);
+}
 __global__ void bf16_to_f32_kernel(const uint16_t* __restrict__ in, float* __restrict__ out, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = __uint_as_float((uint32_t) in[i] << 16);
 }
 void bf16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
+    if (n % 4 == 0 && (reinterpret_cast<uintptr_t>(in) & 7u) == 0 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+        pascal_widen4_kernel<false><<<(unsigned) ((n + 1023) / 1024), 256, 0, st>>>(
+            reinterpret_cast<const uint2*>(in), reinterpret_cast<float4*>(out), n / 4);
+        return;
+    }
     bf16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
+}
+// Pack only the live part of each padded activation row into the SGEMM tile.
+template <bool F16, int Width>
+__global__ void pascal_widen_strided(const uint16_t* __restrict__ in, float* __restrict__ out,
+                                     int64_t rows, int64_t k, int64_t stride) {
+    const int64_t col = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * Width;
+    if (col >= k) return;
+    for (int64_t r = blockIdx.y; r < rows; r += gridDim.y) {
+        if constexpr (Width == 4) {
+            const uint2 v = *reinterpret_cast<const uint2*>(in + r * stride + col);
+            *reinterpret_cast<float4*>(out + r * k + col) = pascal_widen4<F16>(v);
+        } else {
+            const uint16_t v = in[r * stride + col];
+            out[r * k + col] = F16 ? __half2float(__ushort_as_half(v)) : __uint_as_float((uint32_t) v << 16);
+        }
+    }
+}
+template <bool F16>
+void pascal_pack_rows(const uint16_t* in, float* out, int64_t rows, int64_t k, int64_t stride, cudaStream_t st) {
+    const unsigned y = (unsigned) std::min<int64_t>(rows, 65535);
+    if ((k | stride) % 4 == 0 && (reinterpret_cast<uintptr_t>(in) & 7u) == 0) {
+        pascal_widen_strided<F16, 4><<<dim3((unsigned) ((k + 1023) / 1024), y), 256, 0, st>>>(in, out, rows, k, stride);
+    } else {
+        pascal_widen_strided<F16, 1><<<dim3((unsigned) ((k + 255) / 256), y), 256, 0, st>>>(in, out, rows, k, stride);
+    }
+}
+
+// The shared-expert gate and HC inject only need one or four dots per token.
+// One CTA shares each X load across all outputs without materializing FP32 X/W.
+// Opt-in: the reduction order differs from cuBLAS SGEMM.
+template <int N>
+__global__ void pascal_bf16_narrow(const uint2* __restrict__ x, const uint2* __restrict__ w,
+                                    float* __restrict__ y, int64_t k4, int64_t ldx4, int64_t ldy, float beta) {
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    float sum[N] = {};
+    for (int64_t i = tid; i < k4; i += 128) {
+        const float4 a = pascal_bf16x4(x[blockIdx.x * ldx4 + i]);
+        #pragma unroll
+        for (int j = 0; j < N; ++j) {
+            const float4 b = pascal_bf16x4(__ldg(w + j * k4 + i));
+            sum[j] = fmaf(a.x, b.x, sum[j]);
+            sum[j] = fmaf(a.y, b.y, sum[j]);
+            sum[j] = fmaf(a.z, b.z, sum[j]);
+            sum[j] = fmaf(a.w, b.w, sum[j]);
+        }
+    }
+    __shared__ float partial[4][N];
+    #pragma unroll
+    for (int j = 0; j < N; ++j) {
+        #pragma unroll
+        for (int d = 16; d; d >>= 1) sum[j] += __shfl_down_sync(0xffffffffu, sum[j], d);
+        if (!lane) partial[warp][j] = sum[j];
+    }
+    __syncthreads();
+    if (tid < N) {
+        const float v = (partial[0][tid] + partial[1][tid]) + (partial[2][tid] + partial[3][tid]);
+        float* dst = y + blockIdx.x * ldy + tid;
+        *dst = beta == 0.0f ? v : fmaf(beta, *dst, v);
+    }
+}
+
+bool pascal_narrow(const uint16_t* x, const uint16_t* w, float* y, int64_t t, int64_t n, int64_t k,
+                   int64_t ldx, int64_t ldy, float beta, cudaStream_t st) {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PASCAL_BF16_NARROW");
+        return v && std::atoi(v) == 1;
+    }();
+    if (!on || (n != 1 && n != 4) || k < 512 || (k | ldx) % 4 ||
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(w)) & 7u)) return false;
+    const auto* xv = reinterpret_cast<const uint2*>(x);
+    const auto* wv = reinterpret_cast<const uint2*>(w);
+    if (n == 1) pascal_bf16_narrow<1><<<(unsigned) t, 128, 0, st>>>(xv, wv, y, k / 4, ldx / 4, ldy, beta);
+    else        pascal_bf16_narrow<4><<<(unsigned) t, 128, 0, st>>>(xv, wv, y, k / 4, ldx / 4, ldy, beta);
+    if (cudaGetLastError() != cudaSuccess) return false;
+    [[maybe_unused]] static const bool logged = [] {
+        std::fprintf(stderr, "strata prefill: Pascal fused BF16 narrow projections ON (STRATA_PASCAL_BF16_NARROW=1)\n");
+        return true;
+    }();
+    return true;
 }
 #endif
 // The current device's compute capability as 10 * major + minor, per device (a layer split can mix cards); 0: not
@@ -1402,6 +1505,11 @@ __global__ void f16_to_f32_kernel(const uint16_t* __restrict__ in, float* __rest
 }
 void f16_to_f32(const uint16_t* in, float* out, int64_t n, cudaStream_t st) {
     if (n <= 0) return;
+    if (n % 4 == 0 && (reinterpret_cast<uintptr_t>(in) & 7u) == 0 && (reinterpret_cast<uintptr_t>(out) & 15u) == 0) {
+        pascal_widen4_kernel<true><<<(unsigned) ((n + 1023) / 1024), 256, 0, st>>>(
+            reinterpret_cast<const uint2*>(in), reinterpret_cast<float4*>(out), n / 4);
+        return;
+    }
     f16_to_f32_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, st>>>(in, out, n);
 }
 int g_dense_f32 = -1;   // gemm_set_dense_f32 (the parity test: 0 / 1 on any card); -1 = STRATA_DENSE_F32
@@ -1867,6 +1975,10 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
     constexpr bool kPascalPath = false;
 #endif
     if (const int path = K > 0 ? bf16_path() : 0; (path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
+#if defined(STRATA_EXPERIMENTAL_SM60)
+        if (path == 2 && !x_f16 && (N == 1 || N == 4) && current_cc() >= 60 &&
+            pascal_narrow(X, W, Y, T, N, K, ldx ? ldx : K, ldy, beta, (cudaStream_t) stream_)) return;
+#endif
         // FP16 (path 1) or FP32 (path 2, Pascal) copies of the weight and of X, converted in tiles.  Issue #1757: when
         // the buffers did not fit in the VRAM that was left (a stage of a layer split keeps ~100 MiB), this fell through
         // to the raw BF16 cuBLAS call, which a Pascal card answers with CUBLAS_STATUS_INTERNAL_ERROR (14).  Now the
@@ -1876,12 +1988,21 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         const int mult = path == 2 ? 2 : 1;   // 2-byte elements per converted value
         int64_t w_rows = N;
         int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
+        // Pascal cannot fall back to a native BF16 product. Even a single
+        // row of each operand suffices for SGEMM under memory pressure.
+        const int64_t min_rows = path == 2 ? 1 : 64;
         bool fit = false;
         for (;;) {
             if (grow(tc_w_, tc_w_elems_, mult * w_rows * K) && grow(tc_x_, tc_x_elems_, mult * x_rows * K)) { fit = true; break; }
-            if (w_rows <= 64 && x_rows <= 64) break;
-            w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
-            x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
+            // grow() retains a larger buffer. If one allocation exhausted VRAM, shrinking
+            // only the requested tile sizes would leave the other allocation stranded.
+            if (path == 2 && (tc_w_ || tc_x_)) {
+                if (tc_w_) { cudaFree(tc_w_); tc_w_ = nullptr; tc_w_elems_ = 0; }
+                if (tc_x_) { cudaFree(tc_x_); tc_x_ = nullptr; tc_x_elems_ = 0; }
+            }
+            if (w_rows <= min_rows && x_rows <= min_rows) break;
+            if (w_rows > min_rows) w_rows = std::max(min_rows, w_rows / 2);
+            if (x_rows > min_rows) x_rows = std::max(min_rows, x_rows / 2);
         }
         if (!fit && path == 2) {   // Pascal has no BF16 cuBLAS call to fall back to; Volta keeps its raw one below
             std::fprintf(stderr, "prefill gemm: no GPU memory left for the %s conversion buffers of a %lld x %lld BF16 weight "
@@ -1900,7 +2021,17 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
                     bf16_to_f32(W + n0 * K, wf, nn * K, (cudaStream_t) stream_);
                     for (int64_t t0 = 0; t0 < T; t0 += x_rows) {
                         const int64_t n = std::min<int64_t>(x_rows, T - t0);
-                        bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                        // Each weight tile uses the same X. Keep it when it fits in one slice.
+                        if (n0 == 0 || x_rows < T) {
+                            if (ldx > K) {
+                                if (x_f16) pascal_pack_rows<true>(X + t0 * ldx, xf, n, K, ldx, (cudaStream_t) stream_);
+                                else pascal_pack_rows<false>(X + t0 * ldx, xf, n, K, ldx, (cudaStream_t) stream_);
+                            } else if (x_f16) {
+                                f16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                            } else {
+                                bf16_to_f32(X + t0 * K, xf, n * K, (cudaStream_t) stream_);
+                            }
+                        }
                         ck(cublasSgemm((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) nn, (int) n, (int) K, &alpha,
                                        wf, (int) K, xf, (int) K, &beta, Y + t0 * ldy + n0, (int) ldy),
                            "cublasSgemm (bf16 on Pascal)");

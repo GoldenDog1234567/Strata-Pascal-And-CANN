@@ -107,6 +107,43 @@ other card or toolkit changes. Use CUDA 13.0 or newer for an RTX 50 card.
 
 ### Building it yourself
 
+#### Pascal source branch
+
+On `feature/legacy-pascal-support`, a fresh CUDA build targets `60-real;61-real;62-real` by default. Use a CUDA 12.x
+toolkit. CUDA 13 cannot compile these targets. An explicit `CMAKE_CUDA_ARCHITECTURES` or `CUDAARCHS` takes precedence.
+With `native`, CMake checks the cards visible at configure time. A Pascal-only build enables `STRATA_EXPERIMENTAL_SM60`
+and leaves out the cuBLASLt MXFP8 path.
+
+For a GTX 10 series, P104-100, P4 or P40, build just **sm_61** with Ninja. Run these commands from `engine/`.
+This example selects Qwen4 and an older x86 CPU with AVX but no AVX2. Omit `-DSTRATA_ISA_FLOOR=avx` on a modern CPU.
+For Flash-Next, omit `-DSTRATA_GEOMETRY=q4_lite` and use a fresh build directory.
+
+```sh
+cmake --preset cuda-pascal-sm61 -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.8/bin/nvcc \
+      -DSTRATA_GEOMETRY=q4_lite -DSTRATA_ISA_FLOOR=avx
+cmake --build --preset cuda-pascal-sm61 -j 3
+CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=0 ctest --preset cuda-pascal-sm61
+```
+
+The engine is `build/cuda-pascal-sm61/strata`. Change `CUDA_VISIBLE_DEVICES` to test another card. Check that all five
+tests ran: `gemm_bf16_parity`, `pascal_dp4a_parity`, `dequant_wide_parity`, `mmvq_il_parity` and `qsa_pattn_parity`.
+The first compares against FP32 cuBLAS with inputs widened on the CPU. The second checks the integer dot products
+against a scalar decoder, including fractional inputs that round to Q8. Neither test measures model quality.
+
+Two optional prompt kernels can change results. Set the variable before starting the engine:
+
+- `STRATA_PREFILL_DENSE_DP4A=1` uses integer dot products on sm_61/62 for eligible Q4_K, Q5_K, Q6_K and Q8_0
+  projections with at least 32 prompt rows. It quantizes the activations. Look for `dense dp4a ON` and the first
+  launched shape in the log. A P100 (sm_60) has no native DP4A and does not take this path.
+- `STRATA_PASCAL_BF16_NARROW=1` fuses BF16 conversion and the one- and four-output projections on Pascal. It avoids
+  FP32 scratch for those products, but sums them in a different order. Run `STRATA_PASCAL_BF16_NARROW=1 ctest
+  --preset cuda-pascal-sm61 -R '^gemm_bf16_parity$'` to check it on your card.
+
+`STRATA_PASCAL_DP4A` controls **decode** separately. Pascal uses the four-row Q4_K kernel for one to four columns
+by default. Set it to `0` to compare with regular dispatch. On sm_60 the dot product is emulated.
+
+#### Mixed Pascal and Volta build
+
 ```sh
 # Linux (Windows: the same with the toolkit's nvcc.exe)
 cmake -S engine -B build-cuda12 -DSTRATA_ENABLE_CUDA=ON -DSTRATA_BUILD_TESTS=OFF -DSTRATA_EXPERIMENTAL_SM60=ON \

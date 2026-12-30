@@ -1,4 +1,4 @@
-// src/prefill/dense_dp4a.cuh - Tiled 64x64x32 __dp4a dense prefill GEMM for non-TC CUDA GPUs (sm_61 / TU116 / TU117).
+// src/prefill/dense_dp4a.cuh - Tiled __dp4a dense prefill GEMM for non-TC CUDA GPUs (sm_61 / TU116 / TU117).
 #pragma once
 
 #if !defined(__HIPCC__)
@@ -6,12 +6,16 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 
 namespace strata::prefill::dense_dp4a {
 
+// Symmetric Q8_0 and Q6_K have no minimum term. They need neither a second
+// warp reduction nor a scratch plane for the sums of the original activations.
+template <bool NeedSum>
 __global__ void __launch_bounds__(256) quantize_f16_to_q8_dense_kernel(
     const uint16_t* __restrict__ X_f16,
     int8_t*         __restrict__ X_q8,
@@ -29,7 +33,7 @@ __global__ void __launch_bounds__(256) quantize_f16_to_q8_dense_kernel(
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         amax  = fmaxf(amax,  __shfl_xor_sync(0xffffffffu, amax,  off));
-        sum_v += __shfl_xor_sync(0xffffffffu, sum_v, off);
+        if constexpr (NeedSum) sum_v += __shfl_xor_sync(0xffffffffu, sum_v, off);
     }
     const float sc  = amax > 0.0f ? (amax / 127.0f) : 0.0f;
     const float inv = amax > 0.0f ? (127.0f / amax) : 0.0f;
@@ -38,7 +42,7 @@ __global__ void __launch_bounds__(256) quantize_f16_to_q8_dense_kernel(
     X_q8[blk * 32 + lane] = (int8_t)q;
     if (lane == 0) {
         X_sc[blk] = sc;
-        X_sum[blk] = sum_v;
+        if constexpr (NeedSum) X_sum[blk] = sum_v;
     }
 }
 
@@ -63,7 +67,42 @@ __device__ __forceinline__ void get_scale_min_k4_dev(int j, const uint8_t* q, in
     }
 }
 
+// With 16 lanes across a tile, consecutive columns per lane put two distinct
+// weight rows in each shared bank (4 * 9 words apart). On Pascal, interleave
+// the four columns instead: consecutive lanes read distinct banks and store
+// adjacent FP32 values. The order of the products within each dot is unchanged.
+template <int Cols = 4>
+__device__ __forceinline__ int weight_row(int tx, int j) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 610 || __CUDA_ARCH__ == 620)
+    return tx + 16 * j;
+#else
+    return tx * Cols + j;
+#endif
+}
+
+// A Q4_K/Q5_K row and each of its 32-byte groups keep the block alignment.
+// Expand four low nibbles and (for Q5_K) four high bits in parallel.
 template <int GTYPE>
+__device__ __forceinline__ uint32_t unpack_k4(uint32_t qs, uint32_t qh, int ib) {
+    uint32_t word = (qs >> ((ib & 1) * 4)) & 0x0f0f0f0fu;
+    if constexpr (GTYPE == 13) word |= ((qh >> ib) & 0x01010101u) << 4;
+    return word;
+}
+
+// Q6_K blocks are 210 bytes, so only assume two-byte alignment. Set each
+// byte's top bit before subtracting the bias to prevent inter-byte borrows.
+__device__ __forceinline__ uint32_t unpack_k6(const uint8_t* lo, const uint8_t* hi, int part) {
+    const auto* l = reinterpret_cast<const uint16_t*>(lo);
+    const auto* h = reinterpret_cast<const uint16_t*>(hi);
+    const uint32_t ql = l[0] | (uint32_t(l[1]) << 16);
+    const uint32_t qh = h[0] | (uint32_t(h[1]) << 16);
+    const uint32_t raw = ((ql >> (part >= 2 ? 4 : 0)) & 0x0f0f0f0fu) | (((qh >> (part * 2)) & 0x03030303u) << 4);
+    return (raw + 0x60606060u) ^ 0x80808080u;
+}
+
+// Each thread produces four rows by Cols columns. The 32x32 variant trades
+// some reuse for more independent blocks on short Pascal prompts.
+template <int GTYPE, int Cols = 4>
 __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
     const uint8_t* __restrict__ W_blocks,
     const int8_t*  __restrict__ X_q8,
@@ -72,8 +111,9 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
     float*         __restrict__ Y,
     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta
 ) {
-    const int64_t bn = (int64_t)blockIdx.x * 64;
-    const int64_t bm = (int64_t)blockIdx.y * 64;
+    constexpr int tile = 16 * Cols;
+    const int64_t bn = (int64_t)blockIdx.x * tile;
+    const int64_t bm = (int64_t)blockIdx.y * tile;
     const int tx = threadIdx.x;
     const int ty = threadIdx.y;
     const int tid = ty * 16 + tx;
@@ -85,19 +125,14 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
         (GTYPE == 13) ? (size_t)(K >> 8) * 176u :
                         (size_t)(K >> 8) * 210u;
 
-    __shared__ int32_t sX[64][9];
-    __shared__ int32_t sW[64][9];
-    __shared__ float   sXs[64];
-    __shared__ float   sXsum[64];
-    __shared__ float   sWs[64];
-    __shared__ float   sWm[64];
+    __shared__ int32_t sX[tile][9];
+    __shared__ int32_t sW[tile][9];
+    __shared__ float   sXs[tile];
+    __shared__ float   sXsum[tile];
+    __shared__ float   sWs[tile];
+    __shared__ float   sWm[tile];
 
-    float acc[4][4];
-    #pragma unroll
-    for (int i = 0; i < 4; ++i)
-        #pragma unroll
-        for (int j = 0; j < 4; ++j)
-            acc[i][j] = 0.0f;
+    float acc[4][Cols] = {};
 
     const int r_load = tid >> 2;
     const int c_load = (tid & 3) << 1;
@@ -107,8 +142,14 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
     for (int64_t sub = 0; sub < n_sub; ++sub) {
         if (m_row < T) {
             const int32_t* xptr = reinterpret_cast<const int32_t*>(X_q8 + (size_t)m_row * (size_t)K + (size_t)(sub << 5));
-            sX[r_load][c_load]     = xptr[c_load];
-            sX[r_load][c_load + 1] = xptr[c_load + 1];
+            if constexpr (GTYPE == 12 || GTYPE == 13) {
+                const int2 pair = *reinterpret_cast<const int2*>(xptr + c_load);
+                sX[r_load][c_load]     = pair.x;
+                sX[r_load][c_load + 1] = pair.y;
+            } else {
+                sX[r_load][c_load]     = xptr[c_load];
+                sX[r_load][c_load + 1] = xptr[c_load + 1];
+            }
             if (c_load == 0) {
                 sXs[r_load] = X_sc[(size_t)m_row * (size_t)n_sub + (size_t)sub];
                 if (GTYPE == 12 || GTYPE == 13)
@@ -134,7 +175,6 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
                 const int64_t sb = sub >> 3;
                 const int ib = (int)(sub & 7);
                 const int g = ib >> 1;
-                const int is_hi = ib & 1;
                 const uint8_t* blk = W_blocks + (size_t)n_row * w_row_bytes + (size_t)sb * (GTYPE == 12 ? 144u : 176u);
                 if (c_load == 0) {
                     uint16_t d_raw  = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
@@ -146,20 +186,11 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
                 }
                 const uint8_t* qs = blk + (GTYPE == 12 ? 16 : 48) + g * 32 + c_load * 4;
                 const uint8_t* qh = blk + 16 + c_load * 4;
-                uint32_t v0 = 0, v1 = 0;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    uint32_t b0 = is_hi ? (qs[k] >> 4) : (qs[k] & 15u);
-                    uint32_t b1 = is_hi ? (qs[k + 4] >> 4) : (qs[k + 4] & 15u);
-                    if constexpr (GTYPE == 13) {
-                        b0 |= (((uint32_t)qh[k]     >> ib) & 1u) << 4;
-                        b1 |= (((uint32_t)qh[k + 4] >> ib) & 1u) << 4;
-                    }
-                    v0 |= (b0 << (8 * k));
-                    v1 |= (b1 << (8 * k));
-                }
-                sW[r_load][c_load]     = (int32_t)v0;
-                sW[r_load][c_load + 1] = (int32_t)v1;
+                const uint2 lo = *reinterpret_cast<const uint2*>(qs);
+                uint2 hi = {};
+                if constexpr (GTYPE == 13) hi = *reinterpret_cast<const uint2*>(qh);
+                sW[r_load][c_load]     = unpack_k4<GTYPE>(lo.x, hi.x, ib);
+                sW[r_load][c_load + 1] = unpack_k4<GTYPE>(lo.y, hi.y, ib);
             } else if constexpr (GTYPE == 14) {
                 const int64_t sb = sub >> 3;
                 const int ib = (int)(sub & 7);
@@ -176,18 +207,8 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
                 }
                 const uint8_t* ql = blk + 64 * n_half + ((q_part & 1) ? 32 : 0) + c_load * 4;
                 const uint8_t* qh = blk + 128 + 32 * n_half + c_load * 4;
-                const int hi_nibble = (q_part >= 2) ? 4 : 0;
-                const int qh_shift = 2 * q_part;
-                uint32_t v0 = 0, v1 = 0;
-                #pragma unroll
-                for (int k = 0; k < 4; ++k) {
-                    int8_t w0 = (int8_t)((((ql[k]     >> hi_nibble) & 15) | (((qh[k]     >> qh_shift) & 3) << 4)) - 32);
-                    int8_t w1 = (int8_t)((((ql[k + 4] >> hi_nibble) & 15) | (((qh[k + 4] >> qh_shift) & 3) << 4)) - 32);
-                    v0 |= ((uint32_t)(uint8_t)w0) << (8 * k);
-                    v1 |= ((uint32_t)(uint8_t)w1) << (8 * k);
-                }
-                sW[r_load][c_load]     = (int32_t)v0;
-                sW[r_load][c_load + 1] = (int32_t)v1;
+                sW[r_load][c_load]     = unpack_k6(ql, qh, q_part);
+                sW[r_load][c_load + 1] = unpack_k6(ql + 4, qh + 4, q_part);
             }
         } else {
             sW[r_load][c_load]     = 0;
@@ -197,12 +218,13 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
         __syncthreads();
 
         if constexpr (GTYPE == 14) {
+            static_assert(Cols == 4);
             int32_t iacc0[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
             int32_t iacc1[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
             #pragma unroll
             for (int k4 = 0; k4 < 4; ++k4) {
                 int32_t a0 = sX[ty * 4 + 0][k4], a1 = sX[ty * 4 + 1][k4], a2 = sX[ty * 4 + 2][k4], a3 = sX[ty * 4 + 3][k4];
-                int32_t b0 = sW[tx * 4 + 0][k4], b1 = sW[tx * 4 + 1][k4], b2 = sW[tx * 4 + 2][k4], b3 = sW[tx * 4 + 3][k4];
+                int32_t b0 = sW[weight_row(tx, 0)][k4], b1 = sW[weight_row(tx, 1)][k4], b2 = sW[weight_row(tx, 2)][k4], b3 = sW[weight_row(tx, 3)][k4];
                 iacc0[0][0] = dp4a_s8(a0, b0, iacc0[0][0]); iacc0[0][1] = dp4a_s8(a0, b1, iacc0[0][1]); iacc0[0][2] = dp4a_s8(a0, b2, iacc0[0][2]); iacc0[0][3] = dp4a_s8(a0, b3, iacc0[0][3]);
                 iacc0[1][0] = dp4a_s8(a1, b0, iacc0[1][0]); iacc0[1][1] = dp4a_s8(a1, b1, iacc0[1][1]); iacc0[1][2] = dp4a_s8(a1, b2, iacc0[1][2]); iacc0[1][3] = dp4a_s8(a1, b3, iacc0[1][3]);
                 iacc0[2][0] = dp4a_s8(a2, b0, iacc0[2][0]); iacc0[2][1] = dp4a_s8(a2, b1, iacc0[2][1]); iacc0[2][2] = dp4a_s8(a2, b2, iacc0[2][2]); iacc0[2][3] = dp4a_s8(a2, b3, iacc0[2][3]);
@@ -211,7 +233,7 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
             #pragma unroll
             for (int k4 = 4; k4 < 8; ++k4) {
                 int32_t a0 = sX[ty * 4 + 0][k4], a1 = sX[ty * 4 + 1][k4], a2 = sX[ty * 4 + 2][k4], a3 = sX[ty * 4 + 3][k4];
-                int32_t b0 = sW[tx * 4 + 0][k4], b1 = sW[tx * 4 + 1][k4], b2 = sW[tx * 4 + 2][k4], b3 = sW[tx * 4 + 3][k4];
+                int32_t b0 = sW[weight_row(tx, 0)][k4], b1 = sW[weight_row(tx, 1)][k4], b2 = sW[weight_row(tx, 2)][k4], b3 = sW[weight_row(tx, 3)][k4];
                 iacc1[0][0] = dp4a_s8(a0, b0, iacc1[0][0]); iacc1[0][1] = dp4a_s8(a0, b1, iacc1[0][1]); iacc1[0][2] = dp4a_s8(a0, b2, iacc1[0][2]); iacc1[0][3] = dp4a_s8(a0, b3, iacc1[0][3]);
                 iacc1[1][0] = dp4a_s8(a1, b0, iacc1[1][0]); iacc1[1][1] = dp4a_s8(a1, b1, iacc1[1][1]); iacc1[1][2] = dp4a_s8(a1, b2, iacc1[1][2]); iacc1[1][3] = dp4a_s8(a1, b3, iacc1[1][3]);
                 iacc1[2][0] = dp4a_s8(a2, b0, iacc1[2][0]); iacc1[2][1] = dp4a_s8(a2, b1, iacc1[2][1]); iacc1[2][2] = dp4a_s8(a2, b2, iacc1[2][2]); iacc1[2][3] = dp4a_s8(a2, b3, iacc1[2][3]);
@@ -220,23 +242,24 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
             const float xs0 = sXs[ty * 4 + 0], xs1 = sXs[ty * 4 + 1], xs2 = sXs[ty * 4 + 2], xs3 = sXs[ty * 4 + 3];
             #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                const float ws0 = sWs[tx * 4 + j];
-                const float ws1 = sWm[tx * 4 + j];
+                const float ws0 = sWs[weight_row(tx, j)];
+                const float ws1 = sWm[weight_row(tx, j)];
                 acc[0][j] += xs0 * ((float)iacc0[0][j] * ws0 + (float)iacc1[0][j] * ws1);
                 acc[1][j] += xs1 * ((float)iacc0[1][j] * ws0 + (float)iacc1[1][j] * ws1);
                 acc[2][j] += xs2 * ((float)iacc0[2][j] * ws0 + (float)iacc1[2][j] * ws1);
                 acc[3][j] += xs3 * ((float)iacc0[3][j] * ws0 + (float)iacc1[3][j] * ws1);
             }
         } else {
-            int32_t iacc[4][4] = {{0,0,0,0},{0,0,0,0},{0,0,0,0},{0,0,0,0}};
+            int32_t iacc[4][Cols] = {};
             #pragma unroll
             for (int k4 = 0; k4 < 8; ++k4) {
-                int32_t a0 = sX[ty * 4 + 0][k4], a1 = sX[ty * 4 + 1][k4], a2 = sX[ty * 4 + 2][k4], a3 = sX[ty * 4 + 3][k4];
-                int32_t b0 = sW[tx * 4 + 0][k4], b1 = sW[tx * 4 + 1][k4], b2 = sW[tx * 4 + 2][k4], b3 = sW[tx * 4 + 3][k4];
-                iacc[0][0] = dp4a_s8(a0, b0, iacc[0][0]); iacc[0][1] = dp4a_s8(a0, b1, iacc[0][1]); iacc[0][2] = dp4a_s8(a0, b2, iacc[0][2]); iacc[0][3] = dp4a_s8(a0, b3, iacc[0][3]);
-                iacc[1][0] = dp4a_s8(a1, b0, iacc[1][0]); iacc[1][1] = dp4a_s8(a1, b1, iacc[1][1]); iacc[1][2] = dp4a_s8(a1, b2, iacc[1][2]); iacc[1][3] = dp4a_s8(a1, b3, iacc[1][3]);
-                iacc[2][0] = dp4a_s8(a2, b0, iacc[2][0]); iacc[2][1] = dp4a_s8(a2, b1, iacc[2][1]); iacc[2][2] = dp4a_s8(a2, b2, iacc[2][2]); iacc[2][3] = dp4a_s8(a2, b3, iacc[2][3]);
-                iacc[3][0] = dp4a_s8(a3, b0, iacc[3][0]); iacc[3][1] = dp4a_s8(a3, b1, iacc[3][1]); iacc[3][2] = dp4a_s8(a3, b2, iacc[3][2]); iacc[3][3] = dp4a_s8(a3, b3, iacc[3][3]);
+                #pragma unroll
+                for (int j = 0; j < Cols; ++j) {
+                    const int32_t b = sW[weight_row<Cols>(tx, j)][k4];
+                    #pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        iacc[i][j] = dp4a_s8(sX[ty * 4 + i][k4], b, iacc[i][j]);
+                }
             }
             const float xs0 = sXs[ty * 4 + 0], xs1 = sXs[ty * 4 + 1], xs2 = sXs[ty * 4 + 2], xs3 = sXs[ty * 4 + 3];
             const float xm0 = (GTYPE == 12 || GTYPE == 13) ? sXsum[ty * 4 + 0] : 0.0f;
@@ -244,9 +267,9 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
             const float xm2 = (GTYPE == 12 || GTYPE == 13) ? sXsum[ty * 4 + 2] : 0.0f;
             const float xm3 = (GTYPE == 12 || GTYPE == 13) ? sXsum[ty * 4 + 3] : 0.0f;
             #pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                const float ws = sWs[tx * 4 + j];
-                const float wm = (GTYPE == 12 || GTYPE == 13) ? sWm[tx * 4 + j] : 0.0f;
+            for (int j = 0; j < Cols; ++j) {
+                const float ws = sWs[weight_row<Cols>(tx, j)];
+                const float wm = (GTYPE == 12 || GTYPE == 13) ? sWm[weight_row<Cols>(tx, j)] : 0.0f;
                 acc[0][j] += (float)iacc[0][j] * (xs0 * ws) - xm0 * wm;
                 acc[1][j] += (float)iacc[1][j] * (xs1 * ws) - xm1 * wm;
                 acc[2][j] += (float)iacc[2][j] * (xs2 * ws) - xm2 * wm;
@@ -261,8 +284,8 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
         const int64_t m = bm + ty * 4 + i;
         if (m >= T) continue;
         #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const int64_t n = bn + tx * 4 + j;
+        for (int j = 0; j < Cols; ++j) {
+            const int64_t n = bn + weight_row<Cols>(tx, j);
             if (n >= N) continue;
             const size_t idx = (size_t)m * (size_t)ldy + (size_t)n;
             if (beta == 0.0f) Y[idx] = acc[i][j];
@@ -271,56 +294,69 @@ __global__ void __launch_bounds__(256) dense_kquant_dp4a_prefill_kernel(
     }
 }
 
-// Per-device cached enable check (safe on multi-GPU systems mixing TC and non-TC cards)
-inline bool active_on_current_device() {
-    static int per_dev[16] = {0}; // 0 = unknown, 1 = on, -1 = off
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
-    if (per_dev[dev] != 0) return per_dev[dev] == 1;
+// Cache the enabled architecture, not just a process-wide tile choice.
+inline int enabled_cc(int dev) {
+    static std::atomic<int> per_dev[16] = {}; // 0 = unknown, -1 = off
+    const int cc = per_dev[dev].load(std::memory_order_relaxed);
+    if (cc) return cc;
     cudaDeviceProp prop{};
-    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) {
-        per_dev[dev] = -1;
-        return false;
-    }
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return -1;
     const int env = parse_env(std::getenv("STRATA_PREFILL_DENSE_DP4A"));
     const bool on = enabled(env, prop.major, prop.minor, prop.name);
-    per_dev[dev] = on ? 1 : -1;
-    if (on) {
-        std::fprintf(stderr,
-            "strata prefill: dense dp4a ON for CUDA%d (%s, sm_%d%d); STRATA_PREFILL_DENSE_DP4A=0 turns it off\n",
-            dev, prop.name, prop.major, prop.minor);
-    }
-    return on;
+    const int result = on ? prop.major * 10 + prop.minor : -1;
+    per_dev[dev].store(result, std::memory_order_relaxed);
+    return result;
 }
 
 inline bool try_run(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y,
                     int64_t T, int64_t N, int64_t K, int64_t ldy, float beta, int64_t ldx,
                     void* scratch, int64_t scratch_elems, void* stream) {
-    if (!active_on_current_device() || !shape_ok(ggml_type, T, N, K, ldx)) return false;
+    if (!shape_ok(ggml_type, T, N, K, ldx)) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) return false;
+    const int cc = enabled_cc(dev);
+    if (cc < 0) return false;
+    const bool need_sum = ggml_type == 12 || ggml_type == 13;
+    if (!scratch || scratch_elems <= 0 || (reinterpret_cast<uintptr_t>(scratch) & 7u) ||
+        (reinterpret_cast<uintptr_t>(W_blocks) & (need_sum ? 7u : 1u))) return false;
     const size_t q8_bytes    = (((size_t)T * (size_t)K) + 255u) & ~size_t(255u);
     const size_t sc_bytes    = (((size_t)T * (size_t)(K / 32) * sizeof(float)) + 255u) & ~size_t(255u);
-    const size_t sum_bytes   = sc_bytes;
+    const size_t sum_bytes   = need_sum ? sc_bytes : 0;
     const size_t avail_bytes = (size_t)scratch_elems * 2u;
     if (q8_bytes + sc_bytes + sum_bytes > avail_bytes) return false;
 
     auto* base  = reinterpret_cast<uint8_t*>(scratch);
     auto* x_q8  = reinterpret_cast<int8_t*>(base);
     auto* x_sc  = reinterpret_cast<float*>(base + q8_bytes);
-    auto* x_sum = reinterpret_cast<float*>(base + q8_bytes + sc_bytes);
+    auto* x_sum = need_sum ? reinterpret_cast<float*>(base + q8_bytes + sc_bytes) : nullptr;
     const int64_t total_blocks = T * (K / 32);
     const unsigned q_grid = (unsigned)((total_blocks + 7) / 8);
     const cudaStream_t cs = static_cast<cudaStream_t>(stream);
-    quantize_f16_to_q8_dense_kernel<<<q_grid, 256, 0, cs>>>(X, x_q8, x_sc, x_sum, total_blocks);
+    if (need_sum) quantize_f16_to_q8_dense_kernel<true> <<<q_grid, 256, 0, cs>>>(X, x_q8, x_sc, x_sum, total_blocks);
+    else          quantize_f16_to_q8_dense_kernel<false><<<q_grid, 256, 0, cs>>>(X, x_q8, x_sc, x_sum, total_blocks);
+    if (cudaGetLastError() != cudaSuccess) return false;
 
     const int64_t out_ldy = ldy > 0 ? ldy : N;
-    const dim3 grid((unsigned)((N + 63) / 64), (unsigned)((T + 63) / 64));
-    const dim3 block(16, 16);
+    // A second 32-row tile repeats the weight reads. Only pay for that on
+    // narrow projections, where 64x64 launches too few blocks to fill the GPU.
+    const bool small = (cc == 61 || cc == 62) && need_sum && (T == 32 || (T <= 64 && N <= 512));
+    const unsigned tile = small ? 32 : 64;
+    const dim3 grid((unsigned)((N + tile - 1) / tile), (unsigned)((T + tile - 1) / tile));
+    const dim3 block(16, tile / 4);
     const auto* wb = reinterpret_cast<const uint8_t*>(W_blocks);
-    if (ggml_type == 8)       dense_kquant_dp4a_prefill_kernel<8> <<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+    if (small && ggml_type == 12) dense_kquant_dp4a_prefill_kernel<12, 2><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+    else if (small)           dense_kquant_dp4a_prefill_kernel<13, 2><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
+    else if (ggml_type == 8)  dense_kquant_dp4a_prefill_kernel<8> <<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
     else if (ggml_type == 12) dense_kquant_dp4a_prefill_kernel<12><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
     else if (ggml_type == 13) dense_kquant_dp4a_prefill_kernel<13><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
     else                      dense_kquant_dp4a_prefill_kernel<14><<<grid, block, 0, cs>>>(wb, x_q8, x_sc, x_sum, Y, T, N, K, out_ldy, beta);
-    return cudaGetLastError() == cudaSuccess;
+    if (cudaGetLastError() != cudaSuccess) return false;
+    static std::atomic<bool> logged[16] = {};
+    if (!logged[dev].load(std::memory_order_relaxed) && !logged[dev].exchange(true)) {
+        std::fprintf(stderr, "strata prefill: dense dp4a ON for CUDA%d (sm_%d), type %d T=%lld N=%lld K=%lld tile=%u; "
+                     "STRATA_PREFILL_DENSE_DP4A=0 turns it off\n", dev, cc, ggml_type, (long long) T, (long long) N, (long long) K, tile);
+    }
+    return true;
 }
 
 }  // namespace strata::prefill::dense_dp4a

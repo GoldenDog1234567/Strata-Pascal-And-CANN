@@ -2,15 +2,16 @@
 //
 // Below sm_80 (no BF16 tensor cores) Gemm::bf16 converts the weight and the activations to FP16 and runs the FP16
 // tensor-core GEMM (Volta by default, Turing with STRATA_BF16_TC=1) or widens them to fp32 (Pascal); everywhere else
-// it is the cuBLAS BF16 call itself.  (On Pascal the cuBLAS BF16 reference itself may be refused: the test then fails
-// at the reference, which says so.)  This
-// checks the result against cublasGemmEx on the same BF16 inputs, within fp32-accumulation rounding, over the prompt
+// it is the cuBLAS BF16 call itself. Pascal has no cuBLAS BF16 product: use a single SGEMM on independently
+// widened, contiguous host inputs there. Other devices use cublasGemmEx on the same BF16 inputs. Check the
+// result within fp32-accumulation rounding over the prompt
 // path's shapes: the hyper-connection down / up projections, the router and indexer rows, the PLE value matrix, a T
 // large enough to slice the activations, beta = 1 accumulation (the bf16x2 low parts) and an output row stride wider
-// than N.  --bench adds the time of each against the cuBLAS BF16 product.
+// than N.  --bench adds the time of each against the reference product.
 #include "strata/prefill/gemm.hpp"
 
 #include <cublas_v2.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -40,7 +41,25 @@ bool ok_or(cudaError_t e, const char* what) {
 struct Shape {
     int64_t T, N, K, ldy;
     const char* what;
+    int64_t pad = 0;
+    bool x_f16 = false;
 };
+
+// The oracle never sees the padding or the conversion kernels under test.
+bool upload_f32(const std::vector<uint16_t>& src, int64_t rows, int64_t k, int64_t pad, bool f16, float** dst) {
+    std::vector<float> data(rows * k);
+    for (int64_t r = 0; r < rows; ++r) {
+        for (int64_t j = 0; j < k; ++j) {
+            const uint16_t v = src[r * (k + pad) + j];
+            const uint32_t bits = uint32_t(v) << 16;
+            if (f16) data[r * k + j] = __half2float(__ushort_as_half(v));
+            else std::memcpy(&data[r * k + j], &bits, sizeof(bits));
+        }
+    }
+    const size_t bytes = data.size() * sizeof(float);
+    return ok_or(cudaMalloc(dst, bytes), "FP32 reference") &&
+           ok_or(cudaMemcpy(*dst, data.data(), bytes, cudaMemcpyHostToDevice), "FP32 reference copy");
+}
 
 }  // namespace
 
@@ -61,7 +80,8 @@ int main(int argc, char** argv) {
     if (cublasCreate(&h) != CUBLAS_STATUS_SUCCESS) { std::printf("FAIL: cublasCreate\n"); return 1; }
     cublasSetStream(h, st);
 
-    const Shape shapes[] = {
+    const bool pascal = maj == 6;
+    std::vector<Shape> shapes = {
         {4096, 320, 10240, 0, "hc down (activations sliced)"},
         {4096, 10240, 320, 0, "hc up"},
         {777, 2560, 2560, 0, "PLE value"},
@@ -70,15 +90,29 @@ int main(int argc, char** argv) {
         {2048, 1, 2560, 0, "single row"},
         {333, 128, 2560, 136, "row stride wider than N"},
     };
+    if (pascal) {
+        shapes.push_back({257, 256, 8192, 0, "Qwen4 hc down"});
+        shapes.push_back({33, 4, 8192, 7, "Qwen4 padded hc inject", 64});
+        shapes.push_back({43, 1, 2048, 3, "Qwen4 shared expert gate"});
+        shapes.push_back({43, 4, 8192, 0, "Qwen4 hc inject"});
+        shapes.push_back({35, 4, 2052, 6, "partial reduction warp", 4});
+        shapes.push_back({33, 4, 2048, 6, "unaligned BF16 rows", 1});
+        shapes.push_back({65, 32, 2048, 0, "FP16 activation", 0, true});
+        shapes.push_back({43, 32, 2048, 0, "padded FP16 activation", 64, true});
+        shapes.push_back({17, 7, 131, 11, "odd stride FP16 activation", 3, true});
+        shapes.push_back({13, 5, 129, 0, "scalar tail"});
+    }
     std::mt19937 rng(1234);
     std::normal_distribution<float> nd(0.0f, 1.0f);
     int failures = 0;
     for (const Shape& s : shapes) {
         const int64_t ldy = s.ldy > 0 ? s.ldy : s.N;
-        std::vector<uint16_t> x((size_t) (s.T * s.K)), xlo(x.size()), w((size_t) (s.N * s.K));
+        const int64_t ldx = s.K + s.pad;
+        std::vector<uint16_t> x((size_t) (s.T * ldx), 0x7fff), xlo(x.size(), 0x7fff), w((size_t) (s.N * s.K));
         for (size_t i = 0; i < x.size(); ++i) {
+            if (s.pad && i % ldx >= (size_t) s.K) continue;  // NaN padding
             const float v = 3.0f * nd(rng);          // activations: normalized, a few units
-            x[i] = to_bf16(v);
+            x[i] = s.x_f16 ? __half_as_ushort(__float2half_rn(v)) : to_bf16(v);
             xlo[i] = to_bf16(1e-3f * nd(rng));       // a bf16x2 low part
         }
         for (auto& v : w) v = to_bf16(0.02f * nd(rng));
@@ -96,17 +130,22 @@ int main(int argc, char** argv) {
         cudaMemset(dr, 0, ybytes);
 
         // the product under test: X . W^T, then the low part added with beta = 1
-        gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy);
-        gemm.bf16(dxlo, dw, dy, s.T, s.N, s.K, ldy, 1.0f);
-        // the reference: cuBLAS on the BF16 inputs, the same two calls
+        gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy, 0.0f, ldx, s.x_f16);
+        gemm.bf16(dxlo, dw, dy, s.T, s.N, s.K, ldy, 1.0f, ldx);
+        float *fx = nullptr, *fxlo = nullptr, *fw = nullptr;
+        if (pascal && (!upload_f32(x, s.T, s.K, s.pad, s.x_f16, &fx) ||
+                       !upload_f32(xlo, s.T, s.K, s.pad, false, &fxlo) ||
+                       !upload_f32(w, s.N, s.K, 0, false, &fw))) return 1;
         const float one = 1.0f, zero = 0.0f;
         auto ref = [&](const uint16_t* X, float beta) {
+            if (pascal) return cublasSgemm(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.N, (int) s.T, (int) s.K, &one,
+                                           fw, (int) s.K, X == dx ? fx : fxlo, (int) s.K, &beta, dr, (int) ldy);
             return cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, (int) s.N, (int) s.T, (int) s.K, &one, dw, CUDA_R_16BF,
                                 (int) s.K, X, CUDA_R_16BF, (int) s.K, &beta, dr, CUDA_R_32F, (int) ldy,
                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         };
         if (ref(dx, zero) != CUBLAS_STATUS_SUCCESS || ref(dxlo, one) != CUBLAS_STATUS_SUCCESS) {
-            std::printf("FAIL: reference cublasGemmEx\n");
+            std::printf("FAIL: reference %s\n", pascal ? "cublasSgemm" : "cublasGemmEx");
             return 1;
         }
         if (!ok_or(cudaStreamSynchronize(st), "sync")) return 1;
@@ -118,7 +157,7 @@ int main(int argc, char** argv) {
         for (int64_t t = 0; t < s.T; ++t)
             for (int64_t c = 0; c < s.N; ++c) {
                 const float a = y[(size_t) (t * ldy + c)], b = r[(size_t) (t * ldy + c)];
-                if (!std::isfinite(a)) ++bad;
+                if (!std::isfinite(a) || !std::isfinite(b)) ++bad;
                 worst = std::max(worst, (double) std::fabs(a - b));
                 mag = std::max(mag, (double) std::fabs(b));
             }
@@ -141,11 +180,12 @@ int main(int argc, char** argv) {
                 cudaStreamSynchronize(st);
                 return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 20;
             };
-            const double us_gemm = time([&] { gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy); });
+            const double us_gemm = time([&] { gemm.bf16(dx, dw, dy, s.T, s.N, s.K, ldy, 0.0f, ldx, s.x_f16); });
             const double us_ref = time([&] { ref(dx, zero); });
-            std::printf("      bench: Gemm::bf16 %9.1f us   cuBLAS BF16 %9.1f us   (%.2fx)\n", us_gemm, us_ref,
+            std::printf("      bench: Gemm::bf16 %9.1f us   cuBLAS %s %9.1f us   (%.2fx)\n", us_gemm, pascal ? "FP32" : "BF16", us_ref,
                         us_ref / us_gemm);
         }
+        if (pascal) { cudaFree(fx); cudaFree(fxlo); cudaFree(fw); }
         cudaFree(dx); cudaFree(dxlo); cudaFree(dw); cudaFree(dy); cudaFree(dr);
     }
     cublasDestroy(h);

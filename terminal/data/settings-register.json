@@ -68307,6 +68307,37 @@
    "retired_in": ""
   },
   {
+   "name": "STRATA_PASCAL_BF16_NARROW",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/prefill/gemm.cu",
+     "line": 1426,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "int",
+   "default_state": null,
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:138",
+    "docs/OLDER_GPUS.md:139"
+   ],
+   "status": "opt-in",
+   "owner": "cuda",
+   "note": "Pascal only: set to 1 to fuse BF16 conversion with the shared-expert gate and HC inject projections. FP32 reduction order differs from cuBLAS.",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
    "name": "STRATA_PASCAL_DP4A",
    "backends": [
     "cuda-hip"
@@ -68314,7 +68345,7 @@
    "reads": [
     {
      "file": "engine/src/kernels/cuda/strata_pascal_dp4a.cuh",
-     "line": 197,
+     "line": 111,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -68340,7 +68371,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:142"
+   ],
    "first_commit": "027184d4e0",
    "first_date": "2026-12-21",
    "since": null,
@@ -68348,7 +68381,7 @@
    "last_date": "2026-12-21",
    "status": "default",
    "owner": "cuda",
-   "note": "Default-on on Pascal sm_60/sm_61 via nv_defaults: cleanroom 4x DP4A decode path.",
+   "note": "Default on Pascal sm_60/61/62: four-row Q4_K decode for 1-4 columns, with emulated DP4A on sm_60. Set to 0 to use the regular dispatcher.",
    "retire_after": "",
    "retired_in": ""
   },
@@ -77938,7 +77971,7 @@
    "reads": [
     {
      "file": "engine/src/prefill/dense_dp4a.cuh",
-     "line": 285,
+     "line": 304,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -77951,7 +77984,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/OLDER_GPUS.md:135"
+   ],
    "first_commit": "cce1871dd5",
    "first_date": "2026-12-21",
    "since": null,

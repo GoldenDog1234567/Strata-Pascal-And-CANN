@@ -41,6 +41,20 @@
       }
     },
     {
+      "name": "cuda-pascal-sm61",
+      "displayName": "Pascal sm_61 (GTX 10 series, P4, P40; CUDA 12.x)",
+      "description": "Build the engine and GPU checks for Pascal with native DP4A. For Qwen4 add -DSTRATA_GEOMETRY=q4_lite.",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build/${presetName}",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "STRATA_ENABLE_CUDA": "ON",
+        "STRATA_BUILD_TESTS": "ON",
+        "STRATA_EXPERIMENTAL_SM60": "ON",
+        "CMAKE_CUDA_ARCHITECTURES": "61-real"
+      }
+    },
+    {
       "name": "hip-compile",
       "displayName": "HIP compile-only (the release flags of packaging/build_hip_linux.sh, no tests)",
       "description": "Builds the strata target for gfx1100 and gfx1201 with ROCm's hipcc. A release build links no ggml; if hipcc is not on PATH pass -DCMAKE_HIP_COMPILER=<rocm>/llvm/bin/clang++.",
@@ -60,9 +74,17 @@
     { "name": "cpu-check", "configurePreset": "cpu-check", "jobs": 0 },
     { "name": "cpu-check-native", "configurePreset": "cpu-check-native", "jobs": 0 },
     { "name": "cuda-compile", "configurePreset": "cuda-compile", "targets": ["strata"], "jobs": 0 },
+    { "name": "cuda-pascal-sm61", "configurePreset": "cuda-pascal-sm61", "targets": ["strata", "gemm_bf16_parity", "pascal_dp4a_parity", "dequant_wide_parity", "mmvq_il_parity", "qsa_pattn_parity"] },
     { "name": "hip-compile", "configurePreset": "hip-compile", "targets": ["strata"], "jobs": 0 }
   ],
   "testPresets": [
+    {
+      "name": "cuda-pascal-sm61",
+      "configurePreset": "cuda-pascal-sm61",
+      "filter": { "include": { "name": "^(gemm_bf16_parity|pascal_dp4a_parity|dequant_wide_parity|mmvq_il_parity|qsa_pattn_parity)$" } },
+      "output": { "outputOnFailure": true },
+      "execution": { "noTestsAction": "error", "jobs": 1 }
+    },
     {
       "name": "cpu-check",
       "configurePreset": "cpu-check",

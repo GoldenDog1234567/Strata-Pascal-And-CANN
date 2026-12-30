@@ -1214,7 +1214,14 @@ struct IQ4XSTraits {
             sumi = STRATA_DP4A(r.v[j].x, u0, sumi);
             sumi = STRATA_DP4A(r.v[j].y, u1, sumi);
         }
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 600 && __CUDA_ARCH__ < 700
+        // Keep the signed scale in the integer dot, as in iq4_xs_q8_dot,
+        // B6X and IlIQ4XS. Folding it into dw first rounds the product twice.
+        sumi *= r.ls - 32;
+        const float d = r.dw * __low2float(x[iqs / 4].ds);
+#else
         const float d = r.d * __low2float(x[iqs / 4].ds);
+#endif
         return d * sumi;
     }
 };
@@ -5847,23 +5854,6 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         return;
     }
     if (q45_packed_mmvq_dispatch<false>(weights, x_q8_1, nullptr, y, n_in, n_out, ncols, stream)) return;
-    {
-        static strata::core::PerDeviceFlag<> is_pascal;
-        int dev = 0;
-        if (ncols >= 1 && ncols <= 4 && cudaGetDevice(&dev) == cudaSuccess &&
-            is_pascal.get(dev, [](int d) {
-                int mj = 0, mn = 0;
-                const bool ok = cudaDeviceGetAttribute(&mj, cudaDevAttrComputeCapabilityMajor, d) == cudaSuccess &&
-                                cudaDeviceGetAttribute(&mn, cudaDevAttrComputeCapabilityMinor, d) == cudaSuccess;
-                if (!ok) (void) cudaGetLastError();
-                const int cc = ok ? strata::cc_of(mj, mn) : 0;
-                return cc == 60 || cc == 61;
-            }) &&
-            pascal_dp4a::launch_pascal_q4k(weights, x_q8_1, y, n_in, n_out, ncols, static_cast<cudaStream_t>(stream))) {
-            launch_check();
-            return;
-        }
-    }
 #endif
     validate_shape(n_in, ncols, 256);
     if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
@@ -5871,6 +5861,25 @@ void native_q4_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
+#if !defined(__HIPCC__)
+    if (ncols <= 4 && pascal_dp4a::use_q4k_rows()) {
+        // Share each activation fragment across four rows. Keep the same
+        // quantized-byte sum (not ds.y) and reduction as the interleaved dot.
+        const auto* w = static_cast<const Q4KBlock*>(weights);
+        const auto* x = static_cast<const Q81Block*>(x_q8_1);
+        const auto s = static_cast<cudaStream_t>(stream);
+        const dim3 threads(WARP, WARPS);
+        const unsigned blocks = unsigned((std::size_t(n_out) + 3) / 4);
+        switch (ncols) {
+            case 1: b6_mmvq_rows_kernel<Q4KTraits, 1, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 2: b6_mmvq_rows_kernel<Q4KTraits, 2, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 3: b6_mmvq_rows_kernel<Q4KTraits, 3, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
+            case 4: b6_mmvq_rows_kernel<Q4KTraits, 4, 4><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out); break;
+        }
+        launch_check();
+        return;
+    }
+#endif
     if (rdna_kq_mmvq(12, weights, x_q8_1, y, n_in, n_out, ncols, stream)) { launch_check(); return; }
     STRATA_WAVE_MMVQ(Q4KTraits)
     if (ncols > 1) {
